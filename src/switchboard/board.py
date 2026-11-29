@@ -962,11 +962,25 @@ class Board:
             if closed and datetime.fromisoformat(closed) < cutoff:
                 shutil.rmtree(self.media_directory(row["ask_id"]), ignore_errors=True)
 
+    def root_recipe_asks(self, recipe):
+        return self.core.storage.db.execute(
+            "SELECT * FROM board_asks WHERE json_extract(spec, '$.action.type')='run_as_root' "
+            "AND json_extract(spec, '$.action.recipe')=?",
+            (recipe,),
+        ).fetchall()
+
     async def ask(self, client, args):
         spec = self.ask_spec(args)
         repo, number = self.reference(args["card"])
         async with self._write_lock:
             self.core.policy.require_git_repo(repo)
+            action = args.get("action", {})
+            if (
+                action.get("type") == "run_as_root"
+                and action.get("recipe") == "privacy-reset"
+                and any(row["state"] == "open" for row in self.root_recipe_asks("privacy-reset"))
+            ):
+                raise CapabilityError("invalid_arguments", "A privacy reset ask is already open")
             if "action" in args:
                 try:
                     helper_status = None

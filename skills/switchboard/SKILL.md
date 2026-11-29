@@ -89,14 +89,27 @@ cycles (11 samples at the default 60-second interval), with normal reminders and
 recovery notices. It appears in `ops_alerts_status` incidents and accepts
 `ops_alerts_silence {"probe": "host-pressure", "minutes": 15, "reason": "build maintenance"}`.
 
-The built-in `privacy-prompts` probe reads the last minute of the unified log every
-five minutes for macOS permission (TCC) checks that timed out (kernel "watchdog expired
-for approval entry"). Any timeouts make it degraded; after fifteen minutes it pages the
-owner with the blocked permissions (external drives, Full Disk Access, Photos...).
-When drives return EINTR, Docker hangs starting, or CI steps stall for seconds per
-process, check this probe first. Usually no prompt is on screen: the system tccd has
-wedged and needs `sudo killall -9 tccd sandboxd` (owner-only; launchd relaunches it). Don't tell
-the owner to "answer prompts" without seeing one.
+The built-in `privacy-prompts` probe checks `monitor.privacy_volumes` every five
+minutes. Each configured volume root is scanned by a fresh child with a 20-second
+timeout; the monitor keeps running while it waits. Timeout or EINTR means wedged;
+EPERM/EACCES means denied, never wedged; unmounted paths are skipped. Any wedge is
+degraded; at least one readable volume with no wedges is up; no judged volume is
+unknown. Three consecutive fresh wedged samples page the owner (roughly fifteen
+minutes to detect). Cached readings never count toward the streak. Unknown breaks
+the streak without claiming recovery; working reads send one recovery notice.
+`monitor.privacy_log_detail` optionally adds unified-log watchdog counts to the
+message, with no effect on health. Zero log lines does not rule out a privacy wedge.
+
+`monitor.privacy_reset` is off by default. The owner can enable it with an explicit
+existing non-owner `client` and Slate `card`. That client must already have
+`board:write` and `elevate:request`, and the card's repo must be in
+`allowlists.git.write_repos`; only the owner can grant missing permissions. The
+monitor uses Core policy and audit with system origin, never owner identity.
+After paging it files a confirm action for the `privacy-reset` root recipe, provided
+the helper is available. Open reset asks are deduplicated across cards; closed asks
+also prevent repeats for the same incident across monitor restarts. Approve the
+reset in the Server app with Face ID; it restarts privacy checks without a reboot.
+Don't tell the owner to answer a privacy prompt without seeing one.
 
 Use `ops_service_restart` with `service` and a short `reason` for explicitly
 restartable launchd/docker/remote entries (`ops:restart`). It silences the linked probe

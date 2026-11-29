@@ -18,6 +18,9 @@ DEFAULT_MONITOR = {
     # Storage incidents last days; repeat their notices at most daily.
     "storage_reminder_hours": 24,
     "recovery_alerts": True,
+    "privacy_volumes": [],
+    "privacy_log_detail": False,
+    "privacy_reset": {"enabled": False},
 }
 
 
@@ -27,7 +30,7 @@ def monitor_settings(value):
     ):
         raise ValueError("Invalid monitor fields")
     result = {**DEFAULT_MONITOR, **value}
-    for key in ("enabled", "recovery_alerts"):
+    for key in ("enabled", "recovery_alerts", "privacy_log_detail"):
         if type(result[key]) is not bool:
             raise ValueError("Monitor flags must be boolean")
     for key, maximum in (
@@ -49,6 +52,45 @@ def monitor_settings(value):
             or any(ord(c) < 32 or ord(c) == 127 for c in path)
         ):
             raise ValueError("Heartbeat secret path must be absolute")
+    volumes = result["privacy_volumes"]
+    if (
+        not isinstance(volumes, list)
+        or len(volumes) > 16
+        or any(
+            not isinstance(path, str)
+            or not 1 <= len(path) <= 1024
+            or not Path(path).is_absolute()
+            or Path(path).parent == Path(path)
+            or ".." in Path(path).parts
+            or any(ord(c) < 32 or ord(c) == 127 for c in path)
+            for path in volumes
+        )
+    ):
+        raise ValueError("Privacy volumes must be distinct absolute volume roots (up to 16)")
+    volumes = [str(Path(path)) for path in volumes]
+    if len(set(volumes)) != len(volumes):
+        raise ValueError("Privacy volumes must be distinct")
+    result["privacy_volumes"] = volumes
+    reset = result["privacy_reset"]
+    if (
+        not isinstance(reset, dict)
+        or set(reset) - {"enabled", "client", "card"}
+        or type(reset.get("enabled", False)) is not bool
+    ):
+        raise ValueError("Invalid privacy reset settings")
+    from .auth import CLIENTS
+
+    if "client" in reset and (reset["client"] not in CLIENTS or reset["client"] == "owner"):
+        raise ValueError("Privacy reset requires an existing non-owner client")
+    if "card" in reset and (
+        not isinstance(reset["card"], str)
+        or len(reset["card"]) > 240
+        or not re.fullmatch(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?#[1-9][0-9]*", reset["card"])
+    ):
+        raise ValueError("Privacy reset card must be repo#number or owner/repo#number")
+    if reset.get("enabled") and not {"client", "card"} <= reset.keys():
+        raise ValueError("Enabled privacy reset requires a client and card")
+    result["privacy_reset"] = {"enabled": False, **reset}
     return result
 
 

@@ -165,6 +165,20 @@ monitor:
   reminder_hours: 6
   storage_reminder_hours: 24
   recovery_alerts: true
+  # Check external volume ROOTS in fresh children every five minutes (20s budget each).
+  # Replace these examples privately; an empty list leaves privacy-prompts unknown.
+  privacy_volumes: []
+  # privacy_volumes: [/Volumes/ExampleMedia, /Volumes/ExampleArchive]
+  # Optional unified-log counts are context only, never an alert signal.
+  privacy_log_detail: false
+  # Off by default. The owner explicitly delegates an existing non-owner client;
+  # its policy must grant board:write and elevate:request, with the card's repo in
+  # allowlists.git.write_repos. This example grants nothing and changes no policy.
+  # A paired root helper must offer privacy-reset. Execution still needs phone Face ID.
+  privacy_reset:
+    enabled: false
+    # client: codex
+    # card: example/maintenance#1
   # Dead-man ping after each completed cycle, through the enabled native EventKit helper.
   # File contains one HTTP(S) RFC1918 IPv4 URL, no query/fragment/userinfo; path <=200.
   # Owned regular 0600 file only; never display or log its URL.

@@ -390,6 +390,9 @@ def test_valid_monitor_and_alert_config_load(config):
         "reminder_hours": 0.5,
         "storage_reminder_hours": 24,
         "recovery_alerts": True,
+        "privacy_volumes": [],
+        "privacy_log_detail": False,
+        "privacy_reset": {"enabled": False},
     }
     assert loaded.alerts["ntfy"]["url_file"].startswith("/")
     assert loaded.probes[0]["alert"] is False

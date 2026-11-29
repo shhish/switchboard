@@ -5,6 +5,20 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Functional privacy wedge detection (2026-11-29)
+
+- [x] `privacy-prompts` scans configured external volume roots in fresh children
+  every five minutes, with a 20-second timeout and cancellation cleanup. Timeout
+  and EINTR signal a wedge; denials are unknown and unmounted volumes are skipped.
+  Three consecutive fresh wedged samples page; working reads send one recovery.
+  Unified-log watchdog counts are optional context only.
+- [x] Opt-in `monitor.privacy_reset` creates a deduplicated Slate confirm action
+  for `privacy-reset` through Core policy/audit. No ask while the helper is
+  unavailable; root execution still needs the owner's phone signature. Disabled
+  by default: the owner must configure a volume list, client and card, ensure that
+  client has `board:write` / `elevate:request` and allowlist the card's repo.
+  Fake filesystem/process/helper/Gitea coverage; no live configuration changes.
+
 ## MCP skills extension (2026-11-28)
 
 - [x] Switchboard's skills are also served through the MCP skills extension (`io.modelcontextprotocol/skills` beta):

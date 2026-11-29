@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import json
 import math
 import sqlite3
 import time
@@ -15,11 +16,12 @@ from .alert_config import heartbeat_url
 from .auth import read_private
 from .errors import CapabilityError
 from .eventkit import EventKit
+from .execution import Execution
 
 SYSTEM_PROBE = "@monitor"
 HOST_PRESSURE_PROBE = "host-pressure"
 PRIVACY_PROMPTS_PROBE = "privacy-prompts"
-# Reading the unified log takes seconds: sample it every few minutes, not every cycle.
+# Fresh volume reads have a hard budget and run outside the monitor cycle.
 PRIVACY_SAMPLE_S = 300
 PRIVACY_WAIT_S = 0.2
 MAX_AGENT_SILENCES = 3
@@ -67,7 +69,15 @@ class Monitor:
             self.task = asyncio.create_task(self.run())
 
     async def close(self):
-        tasks = [t for t in (self.task, getattr(self, "privacy_task", None)) if t]
+        tasks = [
+            t
+            for t in (
+                self.task,
+                getattr(self, "privacy_task", None),
+                getattr(self, "privacy_reset_task", None),
+            )
+            if t
+        ]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -90,6 +100,8 @@ class Monitor:
             pressure = await host_pressure.sample()
             prompts = await self.privacy_sample(time.time())
             self.process(result["services"], time.time(), pressure=pressure, prompts=prompts)
+            if prompts is not None:
+                self.schedule_privacy_reset()
             await self.heartbeat()
             if self.watches:
                 try:
@@ -103,30 +115,85 @@ class Monitor:
                     pass  # Capture failures never end monitoring or its other work.
 
     async def privacy_sample(self, now):
-        """Latest privacy-prompt reading, refreshed at most every PRIVACY_SAMPLE_S.
+        """Consume each completed functional sample once, never count cached failures.
 
-        Reading the unified log can take seconds on a loaded Mac, so the refresh runs
-        in the background: a cycle waits at most PRIVACY_WAIT_S for it, then reports the
-        previous reading (None until the first one lands) and moves on.
+        A refresh runs in the background; a cycle waits at most PRIVACY_WAIT_S.
+        Other probes, delivery and heartbeat keep running while a child is wedged.
         """
         last = getattr(self, "privacy_last", None)
-        if last and now - last[0] < PRIVACY_SAMPLE_S:
-            return last[1]
         task = getattr(self, "privacy_task", None)
-        if task is None:
+        if task is None and (last is None or now - last[0] >= PRIVACY_SAMPLE_S):
 
             async def refresh():
                 try:
-                    reading = await privacy_prompts.sample()
+                    reading = await privacy_prompts.sample(
+                        self.config.monitor["privacy_volumes"],
+                        log_detail=self.config.monitor["privacy_log_detail"],
+                    )
                 except Exception:
-                    reading = None  # An unreadable log is "unknown", never a guess.
+                    reading = {"status": "unknown", "volumes": {}, "log": None}
                 self.privacy_last = (now, reading)
 
             task = self.privacy_task = asyncio.create_task(refresh())
             task.add_done_callback(lambda _: setattr(self, "privacy_task", None))
-        await asyncio.wait({task}, timeout=PRIVACY_WAIT_S)
+        if task is not None:
+            await asyncio.wait({task}, timeout=PRIVACY_WAIT_S)
         last = getattr(self, "privacy_last", None)
-        return last[1] if last else None
+        if last is not None and last[0] != getattr(self, "privacy_consumed", None):
+            self.privacy_consumed = last[0]
+            return last[1]
+        return None
+
+    def schedule_privacy_reset(self):
+        if (
+            not self.board
+            or not self.config.monitor["privacy_reset"]["enabled"]
+            or self.silenced(PRIVACY_PROMPTS_PROBE, time.time())
+            or getattr(self, "privacy_reset_task", None) is not None
+        ):
+            return
+        row = self.db.execute(
+            "SELECT * FROM monitor_state WHERE name=?", (PRIVACY_PROMPTS_PROBE,)
+        ).fetchone()
+        if row and row["status"] == "degraded" and row["alerted"]:
+
+            async def create():
+                try:
+                    await self.privacy_reset_ask(row["incident_id"])
+                except Exception:
+                    pass  # Board failures never stop monitoring; retry on the next sample.
+
+            task = self.privacy_reset_task = asyncio.create_task(create())
+            task.add_done_callback(lambda _: setattr(self, "privacy_reset_task", None))
+
+    async def privacy_reset_ask(self, incident):
+        # Durable asks, including closed asks for this incident, survive monitor restarts.
+        for row in self.board.root_recipe_asks("privacy-reset"):
+            spec = json.loads(row["spec"])
+            if row["state"] == "open" or any(
+                item.get("label") == "Privacy incident" and item.get("value") == incident
+                for item in spec.get("evidence", [])
+            ):
+                return
+        settings = self.config.monitor["privacy_reset"]
+        # Explicit owner opt-in delegates an existing client; Core enforces its current
+        # board:write and elevate:request scopes and repo allowlist, and audits the call.
+        # Board.ask checks helper availability before creating anything. Phone-signed
+        # board_answer remains the only path that can actually execute the recipe.
+        await self.board.core.call(
+            settings["client"],
+            "board_ask",
+            {
+                "card": settings["card"],
+                "kind": "confirm",
+                "prompt": "Drives can't be read because macOS privacy checks are stuck. "
+                "Restart those checks? This needs Face ID in the Server app, with no reboot.",
+                "yes_label": "Reset privacy checks",
+                "action": {"type": "run_as_root", "recipe": "privacy-reset"},
+                "evidence": [{"label": "Privacy incident", "value": incident, "state": "done"}],
+            },
+            Execution.new("system", causation_id=incident),
+        )
 
     async def heartbeat(self):
         path = self.config.monitor.get("heartbeat_url_file")
@@ -202,9 +269,9 @@ class Monitor:
             if prompts is not None:
                 self.transition(
                     {"name": PRIVACY_PROMPTS_PROBE, "group": "host", "privacy_detail": prompts},
-                    "degraded" if prompts["waits"] else "up",
+                    prompts["status"],
                     now,
-                    "prompts_unanswered" if prompts["waits"] else None,
+                    "privacy_wedged" if prompts["status"] == "degraded" else None,
                 )
             for row in services:
                 probe = configs.get(row["name"])
@@ -233,8 +300,8 @@ class Monitor:
             # N samples span N-1 intervals: never page before ten minutes at this cadence.
             return math.ceil(600 / self.config.monitor["interval_s"]) + 1
         if probe["name"] == PRIVACY_PROMPTS_PROBE:
-            # A prompt answered within a few minutes is normal; page after fifteen.
-            return math.ceil(900 / self.config.monitor["interval_s"]) + 1
+            # Only fresh five-minute samples count, irrespective of monitor cadence.
+            return 3
         threshold = probe.get("failures_before_alert", self.config.monitor["failures_before_alert"])
         if reason == "timeout":
             # Refused/5xx means the service is gone; a slow answer needs a longer streak.
@@ -276,6 +343,10 @@ class Monitor:
             state.update(status=status, last_change_at=now)
         if status == "unknown" or observe_only:
             # Preserve all incident counters/times. A permission issue is not recovery.
+            if name == PRIVACY_PROMPTS_PROBE and status == "unknown":
+                state["consecutive_failures"] = 0
+                if not state["alerted"]:
+                    state.update(down_since=None, incident_id=None)
             if observe_only and not probe.get("alert", True):
                 # Opting out retires the alert incident, but preserves health history.
                 state.update(
@@ -386,12 +457,15 @@ class Monitor:
             body = (
                 f"macOS permission checks are answering again after {elapsed}."
                 if kind == "recovery"
-                else f"macOS permission checks have been timing out for {elapsed}, since {since}, "
-                f"so apps can't use: {privacy_prompts.describe(probe['privacy_detail'])}. "
-                "External drives, Docker and file reads hang until this clears. If a privacy "
-                "prompt is on the Mac's screen, answer it; if none is, the permission service "
-                "is stuck: run `sudo killall -9 tccd sandboxd` (macOS restarts both at once)."
+                else f"Fresh processes can't read external drives: macOS privacy checks "
+                f"have been stuck for {elapsed}, since {since}. "
+                "Approve the reset in the Server app. This restarts privacy checks, with no reboot."
             )
+            log = probe["privacy_detail"].get("log")
+            if kind != "recovery" and log is not None:
+                body += f" Recent approval watchdog waits: {log['waits']}."
+                if log["services"]:
+                    body += f" {privacy_prompts.describe(log)}."
         elif "storage_detail" in probe:
             severity = "Critical" if state["status"] == "down" else "Warning"
             title = f"[{name}] [{'Recovered' if kind == 'recovery' else severity}]"
