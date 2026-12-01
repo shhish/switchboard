@@ -11,7 +11,7 @@
   resolves a grant.
 - Every capability call is audited in SQLite and redacted JSONL. Credentials,
   request headers, backend bodies and arbitrary exception text must not be logged.
-- The server rejects non-loopback peers/Host and Origin headers. Local backend
+- The local listener rejects non-loopback peers/Host and Origin headers. Local backend
   URLs use HTTP literal loopback addresses. Probes accept loopback and RFC1918;
   remote hosts additionally accept RFC 6598 shared space. No broader private-IP
   classification is used. Backend redirects and environment proxies are disabled;
@@ -127,3 +127,32 @@ includes at most 1500 output characters in a fenced block. Comment retries check
 the marker to avoid duplicate receipts. Output and signatures never enter audit;
 root receipts audit only ask ID, kind, recipe ID, result and exit code.
 Doctor reports helper availability as information, never a degraded service.
+
+## Optional public OAuth listener
+
+The public front door is disabled by default and still binds **127.0.0.1 only**
+on its own port (18801). An owner-configured HTTPS tunnel is the only external
+path. The local listener's Host, peer, Origin and file-token checks are unchanged.
+Enabling the public listener and extending redirect/CIMD allowlists are owner
+operations. See [REMOTE.md](REMOTE.md) for setup and trust boundaries.
+
+Public requests require an exact configured Host and an absent or exactly
+allowlisted Origin; duplicate guarded headers are rejected. Issuer and resource
+URLs come from configuration, never forwarded headers. Public clients use S256
+PKCE, exact registered redirects and required resource binding. CIMD is a local
+allowlist lookup and never triggers a metadata fetch. Each sign-in requires an
+owner-approved pairing request before a grant is created or registration trusted.
+Agents cannot create the internal `approve_signin` Slate action. Phone answers
+recheck pending state, expiry and policy before approval; no/withdrawal deny it.
+
+Opaque access/refresh tokens and authorization codes are stored only as hashes
+in private SQLite. Tokens resolve to a revocable grant and ordinary policy identity;
+missing/changed policy takes effect immediately. The owner identity cannot be
+selected. Rotated refresh reuse after sixty seconds revokes the grant. Retry
+replies are memory-only, with a fail-closed restart behavior documented in REMOTE.
+Authenticated audit entries include the server-derived `_oauth_grant`, overriding
+caller hints. Discovery, registration and authorization are bounded by global and
+per-IP limits; registration and pending counts are capped. Public responses are
+uncacheable and the pairing page uses a nonce-limited script, same-origin polling,
+no external assets, no referrers, and no embedding. Public MCP shares the local
+adapter's body, Accept, JSON and metadata validation and exposes no owner routes.

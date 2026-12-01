@@ -60,6 +60,8 @@ More things you can ask:
   </picture>
 </p>
 
+Hosted Claude and ChatGPT can connect through an optional [OAuth front door](docs/REMOTE.md), with each sign-in approved on your phone. It is off by default.
+
 Each agent gets its own token and its own permissions. House knowledge (which library is which, what "the bedroom lights" means, that the garage door needs a human) is kept here once, and every agent uses it.
 
 ## What it can do

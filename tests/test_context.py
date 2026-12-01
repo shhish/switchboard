@@ -371,9 +371,11 @@ def test_example_config_and_scopes(config):
     policy = yaml.safe_load(Path("config/policy.example.yaml").read_text())
     for client, rule in policy["clients"].items():
         assert ("weather:read" in rule["scopes"]) is (client != "dream")
-        assert ("context:read" in rule["scopes"]) is (client not in ("cortex", "deepseek", "dream"))
+        assert ("context:read" in rule["scopes"]) is (
+            client not in ("cortex", "deepseek", "dream", "remote")
+        )
         assert ("context:write" in rule["scopes"]) is (
-            client not in ("cortex", "deepseek", "dream")
+            client not in ("cortex", "deepseek", "dream", "remote")
         )
 
 

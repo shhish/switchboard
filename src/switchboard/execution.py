@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 
 # Set while a routine step calls a tool, so HomeRelay writes carry the run as
 # their cause and the engine can tell its own echoes from real changes.
+PUBLIC_GRANT = contextvars.ContextVar("public_grant", default=None)
+
 ROUTINE_CAUSE = contextvars.ContextVar("routine_cause", default=None)
 
 ORIGINS = ("agent", "owner", "routine", "event_rule", "schedule", "system")

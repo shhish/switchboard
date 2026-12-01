@@ -42,6 +42,14 @@ CHECKS = obj(
             **array(obj({"host": string(40), **CHECK["properties"]}, ("host", "status", "reason"))),
             "maxItems": 8,
         },
+        "public": obj(
+            {
+                "status": string(),
+                "hostname_set": {"type": "boolean"},
+                "active_grants": {"type": "integer", "minimum": 0},
+                "pending": {"type": "integer", "minimum": 0},
+            }
+        ),
         "probes": obj({"status": string(), "configured": {"type": "integer"}}),
         "audit_chain": obj(
             {

@@ -78,7 +78,7 @@ ACTION["description"] = (
 )
 ACTION_RESULT = obj(
     {
-        "type": ACTION_TYPE,
+        "type": {"type": "string", "enum": [*ACTION_TYPE["enum"], "approve_signin"]},
         "summary": string(400000),
         "sign_payload": string(524288),
         "kind": {

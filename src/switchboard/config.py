@@ -368,13 +368,18 @@ class Config:
     alerts: dict = field(default_factory=dict)
     storage: dict = field(default_factory=dict)
     memory: dict = field(default_factory=dict)
+    public: dict = field(default_factory=dict)
 
     def __post_init__(self):
         from .brew import settings as brew_settings
         from .elevate import settings as elevate_settings
         from .memory import settings as memory_settings
+        from .public_config import settings as public_settings
         from .tunnel import settings as tunnel_settings
 
+        self.public = public_settings(self.public)
+        if self.public["enabled"] and self.public["port"] == self.port:
+            raise ValueError("public.port must differ from the local port")
         self.elevate = elevate_settings(self.elevate)
         self.brew = brew_settings(self.brew)
         self.tunnel = tunnel_settings(self.tunnel)
@@ -420,6 +425,7 @@ class Config:
             "brew",
             "tunnel",
             "elevate",
+            "public",
         }:
             raise ValueError("Invalid config fields")
         result = cls(
@@ -437,8 +443,12 @@ class Config:
         from .brew import settings as brew_settings
         from .elevate import settings as elevate_settings
         from .memory import settings as memory_settings
+        from .public_config import settings as public_settings
         from .tunnel import settings as tunnel_settings
 
+        result.public = public_settings(data.get("public", {}))
+        if result.public["enabled"] and result.public["port"] == result.port:
+            raise ValueError("public.port must differ from the local port")
         result.elevate = elevate_settings(data.get("elevate", {}))
         result.brew = brew_settings(data.get("brew", {}))
         result.tunnel = tunnel_settings(data.get("tunnel", {}))

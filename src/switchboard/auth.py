@@ -20,6 +20,7 @@ CLIENTS = (
     "cortex",
     "owner",
     "dream",
+    "remote",
 )
 
 

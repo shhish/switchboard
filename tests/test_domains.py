@@ -83,6 +83,15 @@ async def test_calendar_reminders_truthful_windows(core):
     assert "Private Things" not in json.dumps(result)
 
 
+async def test_doctor_oauth_identity_needs_no_file_token(core, config):
+    (config.token_dir / "remote.token").unlink()
+    result = await core.call("owner", "ops_switchboard_status", {})
+    assert result["tokens"]["remote"] == {"status": "info", "reason": "OAuth sign-in only"}
+    (config.token_dir / "dot.token").unlink()
+    result = await core.call("owner", "ops_switchboard_status", {})
+    assert result["tokens"]["dot"]["status"] == "down"
+
+
 async def test_doctor_no_secrets_and_wrong_modes(core, config):
     result = await core.call("dot", "ops_switchboard_status", {})
     assert result["backends"]["home"]["status"] == "ok"

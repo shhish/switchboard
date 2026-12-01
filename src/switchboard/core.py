@@ -44,6 +44,9 @@ class Core:
         self.policy = Policy(config.config_dir / "policy.yaml")
         self.storage = Storage(config.state_dir)
         self.audit = Audit(self.storage, config.log_dir, self.catalog_version)
+        from .oauth import OAuth
+
+        self.oauth = OAuth(self) if config.public["enabled"] else None
         self.approvals = Approvals(self.storage, config.approval_ttl_s)
         self.jobs = Jobs(self.storage)
         self.backends = Backends(config)

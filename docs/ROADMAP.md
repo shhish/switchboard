@@ -383,3 +383,15 @@ profiles alongside; light evals (F) follow E.
 - [ ] One weekly upkeep report (owner workspace, homelab-ops) for things that can't
   update themselves (held Homebrew packages, OpenClaw, Docker images, *arr apps, macOS,
   Pi reboots, drift audit), approved per item from the Server app.
+
+## Remote front door (disabled by default)
+
+- [x] Separate loopback OAuth listener, exact Host/Origin checks, discovery,
+  allowlisted DCR/CIMD, S256 PKCE and resource-bound opaque tokens.
+- [x] Owner CLI and phone pairing approval, policy-bound `remote` identity,
+  refresh rotation/reuse revocation, grant audit context and doctor counts.
+- [ ] Owner: review private policy and enable the public listener.
+- [ ] Owner: route the HTTPS tunnel hostname to 127.0.0.1:18801.
+- [ ] Owner: complete and verify the first hosted-app sign-in on the phone.
+
+Setup, limits and restart behavior: [REMOTE.md](REMOTE.md).

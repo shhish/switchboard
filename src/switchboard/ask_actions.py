@@ -66,6 +66,15 @@ def grant_summary(grants):
 def validate_action(core, action, *, applying=False, helper_status=None):
     """Return canonical, server-authored approval text, never agent-authored text."""
     kind = action["type"]
+    if kind == "approve_signin":
+        from .oauth import OAuthError
+
+        try:
+            if core.oauth is None:
+                invalid()
+            return core.oauth.approval_action(action)
+        except OAuthError:
+            invalid()
     if kind == "run_as_root":
         from .elevate import validate_root
 
@@ -237,7 +246,10 @@ def apply_action(core, ask_id, action):
         validated = validate_action(core, raw, applying=True)
         if validated != {k: v for k, v in action.items() if k not in {"result", "message"}}:
             invalid()
-        if action["type"] in {"grant_scope", "grant_scopes"}:
+        if action["type"] == "approve_signin":
+            core.oauth.approve(action["request"], action["identity"])
+            already = False
+        elif action["type"] in {"grant_scope", "grant_scopes"}:
             grants = action.get("grants") or [
                 {"client": action["client"], "scope": action["scope"]}
             ]

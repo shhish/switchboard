@@ -56,6 +56,9 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
         "log_dir": mode_check(config.log_dir, 0o700),
         "probes": {"status": "ok", "configured": len(config.probes)},
     }
+    from .oauth import doctor as public_doctor
+
+    checks["public"] = public_doctor(config, monitor.db if monitor is not None else None)
     checks["storage"] = {
         "status": "disabled"
         if not config.storage["enabled"]
@@ -97,6 +100,7 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
                 row = db.execute(
                     "SELECT value FROM monitor_meta WHERE key='last_cycle_at'"
                 ).fetchone()
+                checks["public"] = public_doctor(config, db)
                 last_cycle = row[0] if row else None
                 heartbeat = heartbeat_status(config, db)
                 checks["audit_chain"] = audit_chain(db)
@@ -168,8 +172,14 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
     tokens = Tokens(config.token_dir)
     tokens.refresh()
     token_checks = {}
+    oauth_identity = (config.public or {}).get("default_identity")
     for client in sorted(expected):
-        check = mode_check(config.token_dir / f"{client}.token", 0o600)
+        path = config.token_dir / f"{client}.token"
+        if client == oauth_identity and not path.exists():
+            # Hosted apps reach this identity only through OAuth sign-in; no file token.
+            token_checks[client] = {"status": "info", "reason": "OAuth sign-in only"}
+            continue
+        check = mode_check(path, 0o600)
         if check["status"] == "ok" and client not in tokens.hashes:
             check = {"status": "degraded", "reason": "invalid or duplicate credential"}
         token_checks[client] = check

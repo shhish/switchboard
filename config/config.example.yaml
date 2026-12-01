@@ -363,3 +363,22 @@ memory:
   enabled: false
   daily_write_cap: 50
   digest_hour: 9  # Local time; tidy runs after 03:00 and never changes records.
+
+# Optional OAuth front door for hosted MCP apps. Owner-managed; disabled by default.
+# This listener still binds only 127.0.0.1. See docs/REMOTE.md before enabling.
+# public:
+#   enabled: false
+#   hostname: mcp.example.com
+#   port: 18801
+#   origins: [https://claude.ai, https://chatgpt.com]
+#   redirect_uris:
+#     - https://claude.ai/api/mcp/auth_callback
+#     - https://chatgpt.com/connector_platform_oauth_redirect
+#     - http://localhost/callback       # Any port; exact /callback path
+#     - http://127.0.0.1/callback        # Any port; exact /callback path
+#   cimd_clients:
+#     https://claude.ai/oauth/mcp-oauth-client-metadata:
+#       client_name: Claude
+#       redirect_uris: [https://claude.ai/api/mcp/auth_callback]
+#   signin_card: null                  # e.g. switchboard#123; null means CLI only
+#   default_identity: remote

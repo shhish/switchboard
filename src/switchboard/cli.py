@@ -22,6 +22,16 @@ def parser():
     root.add_argument("--client", choices=CLIENTS, default="owner", help="CLI token identity")
     sub = root.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
+    signins = sub.add_parser("signins").add_subparsers(dest="action", required=True)
+    signins.add_parser("list")
+    for action in ("approve", "deny", "revoke"):
+        signin = signins.add_parser(action)
+        signin.add_argument("reference")
+        if action == "approve":
+            signin.add_argument(
+                "--as", dest="identity", choices=[c for c in CLIENTS if c != "owner"]
+            )
+
     sub.add_parser("list")
     call = sub.add_parser("call")
     call.add_argument("capability")
@@ -121,6 +131,10 @@ async def request(config, client, method, path, args=None):
 
 async def execute(args, config):
     client = args.client
+    if args.command == "signins":
+        from .signins_cli import execute as signins_execute
+
+        return await signins_execute(args, config)
     if args.command == "memory":
         from .memory_cli import execute as memory_execute
 
@@ -251,7 +265,7 @@ def main():
         config = Config.load()
         if args.command == "serve":
             from .core import Core
-            from .server import serve
+            from .runtime import serve
 
             # Restrict SQLite sidecars and all newly created runtime files.
             os.umask(0o077)

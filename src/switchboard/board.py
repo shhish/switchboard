@@ -969,7 +969,9 @@ class Board:
             (recipe,),
         ).fetchall()
 
-    async def ask(self, client, args):
+    async def ask(self, client, args, *, signin=False):
+        if args.get("action", {}).get("type") == "approve_signin" and not signin:
+            raise CapabilityError("invalid_arguments", "Sign-in asks are server-created only")
         spec = self.ask_spec(args)
         repo, number = self.reference(args["card"])
         async with self._write_lock:
@@ -1218,6 +1220,10 @@ class Board:
                     },
                     ctx=CALL_CONTEXT.get() or Execution.new("owner"),
                 )
+            if stored_action.get("type") == "approve_signin" and (
+                withdraw or answer.get("choice") != ["yes"]
+            ):
+                self.core.oauth.deny(stored_action["request"])
             with self.core.storage.db as db:
                 if withdraw:
                     spec["closed_at"] = datetime.now(UTC).isoformat()

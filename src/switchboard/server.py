@@ -12,7 +12,7 @@ from aiohttp import web
 from .auth import Tokens, loopback_host
 from .errors import CapabilityError
 from .execution import Execution
-from .protocol import Protocol, error_response, http_metadata_error
+from .http_mcp import mcp_response, parse
 
 MAX_REQUEST = 64 * 1024
 CLIENT_KEY = web.RequestKey("client", str)
@@ -46,7 +46,6 @@ CATALOG_HEADER = "X-Switchboard-Catalog"
 
 def create_app(core):
     tokens = Tokens(core.config.token_dir)
-    protocol = Protocol(core)
     recent = defaultdict(deque)
     inflight = defaultdict(int)
 
@@ -90,42 +89,8 @@ def create_app(core):
 
     app = web.Application(middlewares=[security], client_max_size=MAX_REQUEST)
 
-    async def parse(request):
-        if request.content_type != "application/json":
-            raise web.HTTPUnsupportedMediaType(text="Expected application/json")
-        try:
-            return load_json(await request.read())
-        except (ValueError, UnicodeError, RecursionError):
-            raise web.HTTPBadRequest(text="Invalid JSON") from None
-
     async def mcp(request):
-        accept = {v.strip().split(";")[0] for v in request.headers.get("Accept", "").split(",")}
-        if not {"application/json", "text/event-stream"} <= accept:
-            return web.json_response({"error": "Accept JSON and text/event-stream"}, status=406)
-        try:
-            message = await parse(request)
-        except web.HTTPBadRequest:
-            return web.json_response(
-                error_response(
-                    -32700,
-                    "Parse error",
-                    protocol_version=request.headers.get("MCP-Protocol-Version", "2025-03-26"),
-                ),
-                status=400,
-            )
-        metadata_error = http_metadata_error(message, request.headers)
-        if metadata_error:
-            return web.json_response(metadata_error, status=400)
-        result = await protocol.handle(
-            message, request[CLIENT_KEY], request.headers.get("MCP-Protocol-Version")
-        )
-        if result is None:
-            return web.Response(status=202)
-        code = result.get("error", {}).get("code")
-        status = 404 if code == -32601 else 400 if code in (-32022, -32020, -32600) else 200
-        response = web.json_response(result, status=status)
-        response.headers[CATALOG_HEADER] = core.catalog_version
-        return response
+        return await mcp_response(core, request, request[CLIENT_KEY])
 
     async def call(request):
         args = await parse(request)

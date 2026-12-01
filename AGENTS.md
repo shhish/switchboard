@@ -44,6 +44,8 @@ Also fix ops problems (crash loops, noisy logs, stale config) when you find them
   In linked worktrees sharing `.venv`, set `PYTHONPATH="$PWD/src"` for tests and manifests
   so the editable install cannot silently import the main checkout.
 - Bind **127.0.0.1 only**, port 18800 by default. Never bind 0.0.0.0.
+- The public listener is the only path for non-loopback clients: OAuth-only, off by default;
+  enabling it or adding redirect/CIMD allowlist entries is owner-only.
 - Never add generic shell/exec or raw HTTP passthrough tools.
 - Root commands go only through `native/elevate`, which runs only what a paired phone signed.
 - **No finance/trading capabilities ever**, including read-only finance status:

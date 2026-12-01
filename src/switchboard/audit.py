@@ -17,7 +17,7 @@ import time
 from datetime import UTC, date, datetime, timedelta
 
 from .auth import private_dir
-from .execution import Execution, ulid
+from .execution import PUBLIC_GRANT, Execution, ulid
 from .secretscan import looks_secret
 
 SENSITIVE = re.compile(r"token|key|secret|password|auth", re.I)
@@ -203,9 +203,17 @@ class Audit:
         stored = args if args == "[REDACTED]" else safe_args(args, hash_fields)
         if refs := activity_refs(capability, args, result):
             stored = {**(stored if isinstance(stored, dict) else {}), "_activity": refs}
+        if grant_id := PUBLIC_GRANT.get():
+            stored = {**(stored if isinstance(stored, dict) else {}), "_oauth_grant": grant_id}
         args_json = canonical(stored)
         if len(args_json) > MAX_ARGS_BYTES:
-            args_json = canonical({"oversize": len(args_json), "sha256": digest(args_json)[:16]})
+            args_json = canonical(
+                {
+                    "oversize": len(args_json),
+                    "sha256": digest(args_json)[:16],
+                    **({"_oauth_grant": grant_id} if grant_id else {}),
+                }
+            )
         ts_ms = int(time.time() * 1000)
         row = {
             "id": ulid(ts_ms / 1000),
