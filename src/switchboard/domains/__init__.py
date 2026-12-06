@@ -3,6 +3,7 @@
 from ..registry import Registry
 from . import (
     activity,
+    agents,
     alerts,
     approvals,
     audit,
@@ -54,6 +55,7 @@ def build_registry():
     git.register(registry)
     git.register_land(registry)
     board.register(registry)
+    agents.register(registry)
     elevate.register(registry)
     memory.register(registry)
     return registry

@@ -235,6 +235,13 @@ board:
   #   fanart: {label: fanart.tv key, store: file, charset: hex, min_length: 32}
   # See docs/SECRET_HANDOVER.md.
 
+# Optional file snapshot paths for ops_capacity.
+capacity:
+  leases_file: ~/.local/state/sim-lease/leases.json
+  jobs_dir: ~/.local/state/sim-lease/jobs
+  waiters_dir: ~/.local/state/sim-lease/waiters
+  governor_file: ~/.local/state/mac-governor/status.json
+
 backends:
   gitea:
     enabled: false

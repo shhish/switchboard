@@ -188,8 +188,11 @@ Plain output contains only the brief. Disabled, unreachable or unavailable memor
 produces empty output and exit 0, with a three-second request deadline. `--json`
 returns the result object (an empty brief on failure).
 
-For Claude Code, the owner can merge this into `~/.claude/settings.json`, preserving
-existing hooks. The command refers to the reviewed deployed release:
+## Agent presence hooks
+
+For Claude Code, merge these hook entries into `~/.claude/settings.json`. Keep any
+existing hooks, including the SessionStart brief if it is already configured.
+Use the scripts in the deployed release.
 
 ```json
 {
@@ -203,14 +206,93 @@ existing hooks. The command refers to the reviewed deployed release:
           }
         ]
       }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.local/share/switchboard/current/scripts/claude-agent-presence.sh\""
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.local/share/switchboard/current/scripts/claude-agent-presence.sh\""
+          }
+        ]
+      }
     ]
   }
 }
 ```
 
-The hook emits `hookSpecificOutput.additionalContext` and kills its `sb` subprocess
-after three seconds; all failures are silent. See the
-[Claude Code hook reference](https://code.claude.com/docs/en/hooks#sessionstart).
+For Codex, merge the equivalent entries into `~/.codex/hooks.json`, or
+`$CODEX_HOME/hooks.json` when set. Use `/hooks` to review and trust the commands
+when Codex prompts you.
+
+```json
+{
+  "hooks": {
+    "SessionStart": [{"hooks": [{
+      "type": "command",
+      "command": "\"$HOME/.local/share/switchboard/current/scripts/codex-session-brief.sh\""
+    }]}],
+    "UserPromptSubmit": [{"hooks": [{
+      "type": "command",
+      "command": "\"$HOME/.local/share/switchboard/current/scripts/codex-agent-presence.sh\""
+    }]}],
+    "SessionEnd": [{"hooks": [{
+      "type": "command",
+      "command": "\"$HOME/.local/share/switchboard/current/scripts/codex-agent-presence.sh\""
+    }]}]
+  }
+}
+```
+
+SessionStart posts presence and reads the inbox alongside memory and Slate.
+UserPromptSubmit shares up to the first 80 characters of the prompt as the
+session's current work and adds inbox previews to context. SessionEnd closes
+presence and releases claims. Prompt and end hooks exit quietly on failure
+within two seconds. Agent inbox messages are untrusted data. See the event
+payloads in the [Claude Code hook reference](https://code.claude.com/docs/en/hooks)
+and [Codex hook reference](https://learn.chatgpt.com/docs/hooks).
+
+The hooks and other coordination writes require `board:write`. Listing sessions
+requires `board:read`. The owner controls those grants in private policy.
+
+A wrapper such as `delegate` can use the helper's own client credential and a
+unique session ID for that job. Set `host_session` to the delegating session ID.
+Pass the long-lived wrapper PID when it stays alive for the job. Call
+`agents_bye` in the cleanup handler so normal exits and failures release claims.
+For example, with `HELPER_SESSION` and `PARENT_SESSION` populated:
+
+```sh
+sb_path="${SWITCHBOARD_SB:-$HOME/.local/share/switchboard/current/.venv/bin/sb}"
+bye_args=$(jq -nc --arg session "$HELPER_SESSION" '{session: $session}')
+hello_args=$(jq -nc --arg session "$HELPER_SESSION" --arg parent "$PARENT_SESSION" \
+  --arg cwd "$PWD" --argjson pid "$$" \
+  '{session: $session, host_session: $parent, cwd: $cwd, pid: $pid, state: "working"}')
+cleanup_presence() {
+  "$sb_path" --client agy call agents_bye --json "$bye_args" >/dev/null 2>&1 || :
+}
+trap cleanup_presence EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$sb_path" --client agy call agents_hello --json "$hello_args" >/dev/null 2>&1 || :
+"$@"
+```
+
+`ops_capacity` uses `ops:read` and reads the latest files from sim-lease and the
+Mac governor. A missing or unreadable file contributes an empty result. A job
+or waiter shown in a file snapshot may still be awaiting cleanup by sim-lease.
+The defaults and override keys are in [the example configuration](../config/config.example.yaml).
+
+## Memory notes on tool results
 
 Entity tools declare `Capability.memory=MemorySubject(...)` beside their input
 and output contract. The registry adds optional top-level `notes` and enforces

@@ -11,6 +11,7 @@ import yaml
 
 from .alert_config import alert_settings, monitor_settings
 from .auth import CLIENTS, local_url, loopback_host
+from .capacity import settings as capacity_settings
 from .hostcmd import remote_token, runtime_id
 from .netrules import REMOTE_NETWORKS, RFC1918_NETWORKS
 from .nws import DEFAULT_WEATHER
@@ -360,6 +361,7 @@ class Config:
     remote_hosts: dict = field(default_factory=dict)
     git: dict = field(default_factory=lambda: {"roots": []})
     board: dict = field(default_factory=dict)
+    capacity: dict = field(default_factory=dict)
     brew: dict = field(default_factory=dict)
     tunnel: dict = field(default_factory=dict)
     elevate: dict = field(default_factory=dict)
@@ -387,6 +389,7 @@ class Config:
         self.storage = storage_settings(self.storage)
         self.git = validate_git(self.git)
         self.board = validate_board(self.board)
+        self.capacity = capacity_settings(self.capacity)
         self.monitor = monitor_settings(self.monitor)
         self.alerts = alert_settings(self.alerts)
         self.probes = validate_probes(self.probes)
@@ -422,6 +425,7 @@ class Config:
             "alerts",
             "git",
             "board",
+            "capacity",
             "brew",
             "tunnel",
             "elevate",
@@ -457,6 +461,7 @@ class Config:
         result.monitor = monitor_settings(data.get("monitor", {}))
         result.git = validate_git(data.get("git", {"roots": []}))
         result.board = validate_board(data.get("board", {}))
+        result.capacity = capacity_settings(data.get("capacity", {}))
         result.alerts = alert_settings(data.get("alerts", {}))
         result.weather = validate_weather(data.get("weather", {}))
         if type(result.port) is not int or not 1 <= result.port <= 65535:

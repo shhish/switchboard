@@ -59,6 +59,10 @@ SNAPSHOT = output(
             "kernel_level": {"type": ["integer", "null"], "enum": [1, 2, 4, None]},
             "load_per_core": {"type": ["number", "null"], "minimum": 0},
             "swap_used_pct": {"type": ["number", "null"], "minimum": 0},
+            # Present when a fresh memory-governor sample decided the level.
+            "source": {"type": "string", "enum": ["governor"]},
+            "memorystatus_level": {"type": ["integer", "null"], "minimum": 0, "maximum": 100},
+            "paging_per_s": {"type": ["number", "null"], "minimum": 0},
         },
         ("level", "kernel_level", "load_per_core", "swap_used_pct"),
     ),

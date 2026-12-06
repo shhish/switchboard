@@ -371,6 +371,7 @@ async def test_cortex_auth_discovery_and_denials(server, config):
     catalog = await response.json()
     cortex_tools = {
         "activity_feed",
+        "agents_list",
         "approvals_answer",
         "approvals_pending",
         "board_answer",
@@ -382,6 +383,7 @@ async def test_cortex_auth_discovery_and_denials(server, config):
         "elevate_status",
         "ops_pulse",
         "ops_service_history",
+        "ops_capacity",
         "ops_health",
         "ops_switchboard_status",
         "ops_alerts_status",
@@ -428,3 +430,56 @@ def test_slow_probe_overrides(config):
         validate_probes(
             [{"name": "pi", "url": ("http://" + ip(10, 0, 0, 2) + "/"), "timeout_s": 15}]
         )
+
+
+def test_host_pressure_defers_to_a_fresh_governor(tmp_path, monkeypatch):
+    import json
+    from datetime import UTC, datetime, timedelta
+
+    from switchboard import host_pressure
+
+    status = tmp_path / "status.json"
+    monkeypatch.setattr(host_pressure, "GOVERNOR_FILE", status)
+
+    def write(level, age):
+        sampled = (datetime.now(UTC) - timedelta(seconds=age)).isoformat()
+        signals = {"memorystatus_level": 70, "paging_per_s": 120}
+        status.write_text(json.dumps({"level": level, "sampled_at": sampled, "signals": signals}))
+
+    # Load 300 on 10 cores with a healthy memory governor is not critical.
+    write("ok", 10)
+    assert host_pressure.severity(1, 30.0) == ("ok", None)
+    reading = host_pressure.reading("1", (300.0,), 10, "total = 1.00G used = 0.10G")
+    assert reading["level"] == "ok" and reading["source"] == "governor"
+    write("critical", 10)
+    assert host_pressure.severity(1, 0.5) == ("critical", "governor_critical")
+    # A stale sample falls back to the kernel/load rules.
+    write("ok", 600)
+    assert host_pressure.severity(1, 30.0)[0] == "critical"
+    status.write_text("garbled")
+    assert host_pressure.severity(1, 0.5)[0] == "ok"
+
+
+def test_governor_pressure_fits_the_host_snapshot_schema(tmp_path, monkeypatch):
+    """2026-12-06: the governor fields broke ops_host_snapshot's closed schema."""
+    import json
+    from datetime import UTC, datetime
+
+    from switchboard import host_pressure
+    from switchboard.domains.services import SNAPSHOT
+    from switchboard.schema import validate
+
+    status = tmp_path / "status.json"
+    status.write_text(
+        json.dumps(
+            {
+                "level": "busy",
+                "sampled_at": datetime.now(UTC).isoformat(),
+                "signals": {"memorystatus_level": 41, "paging_per_s": 12000},
+            }
+        )
+    )
+    monkeypatch.setattr(host_pressure, "GOVERNOR_FILE", status)
+    pressure = host_pressure.reading("2", (300.0,), 10, "total = 1.00G used = 0.10G")
+    assert pressure["source"] == "governor"
+    validate(pressure, SNAPSHOT["properties"]["pressure"], "pressure")

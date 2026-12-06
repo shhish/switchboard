@@ -207,8 +207,10 @@ class Storage:
             )
             self.db.commit()
 
+        from .agents import migrate as migrate_agents
         from .memory import migrate
 
+        migrate_agents(self.db)
         migrate(self.db)
 
     def close(self):

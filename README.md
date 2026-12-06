@@ -5,15 +5,15 @@
 **One set of hands in your house for every AI agent you use.**
 
 Ask Claude to wake the PS5. Ask Codex why Sonarr restarted at 3am. Ask ChatGPT to dim the bedroom lights.<br/>
-They all go through the same 167 tools, one rulebook and one audit log, running on your own Mac.
+They all go through the same 175 tools, one rulebook and one audit log, running on your own Mac.
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![167 tools](https://img.shields.io/badge/tools-167-success?style=flat-square)
+![175 tools](https://img.shields.io/badge/tools-175-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 167 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 175 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -42,6 +42,7 @@ More things you can ask:
 | *"Anything clash with dinner on Saturday?"* | `calendar_upcoming` | Conflicts from your real calendars |
 | *"Something with chicken, under 30 minutes"* | `recipes_search` | Recipes from your own collection |
 | *"Unlock the front door"* | `home_set_secure` | Waits for your approval, then runs once |
+| *"Who is editing this repo, and can I start a build?"* | `agents_list` · `ops_capacity` | Active sessions, shared file claims, simulator leases and queued jobs |
 | *"Put 'watch together' on the iPlex board"* | `board_add` | An Ideas card in the shared Gitea Slate, linked to iPlex |
 | *"Media Doctor can't read the disks; restart the privacy service"* | `elevate_request` | Face ID on your iPhone, then the Mac runs it as root and posts the result |
 | *"Is this PR green, and is the checkout safe to edit?"* | `git_pr` → `git_local_status` | Gitea CI results and changes in each local worktree |
@@ -56,7 +57,7 @@ More things you can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 167 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 175 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -70,12 +71,13 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 
 | Area | What it does |
 | --- | --- |
-| 🖥️ **Keep the servers alive**<br/><sub>`ops_*` · 21 tools</sub> | Health checks every minute, alerts to your phone and email, logs and restarts, plus a Raspberry Pi as a second host. Homebrew package checks and named upgrades, with approval for held/major versions; Cloudflare tunnel probes and approved route changes. |
+| 🖥️ **Keep the servers alive**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts to your phone and email, logs and restarts, plus a Raspberry Pi as a second host. Homebrew package checks and named upgrades, with approval for held/major versions; Cloudflare tunnel probes and approved route changes. |
 | **See what happened**<br/><sub>`activity_feed` · `ops_pulse` · `ops_service_history`</sub> | An owner timeline of agent work, your answers and service incidents, plus hourly health bars and recent service history. |
 | 💾 **Watch disk health**<br/><sub>`storage_*` · 2 tools</sub> | Disk space, fill trends and SMART warnings for NVMe and USB drives, answered at once from the last sample; fill history for the Raspberry Pi. |
 | 🎬 **Watch things**<br/><sub>`media_*` · 17 tools</sub> | Request movies and shows through Seerr, "what should I watch?", continue watching, who watched what, downloads; Plex sessions with separate episode and show names, artwork rating keys, bandwidth and local/remote state. |
 | 🔀 **Ship code**<br/><sub>`git_*` · 13 tools</sub> | Gitea PRs, CI jobs and redacted logs; shared checkout status; allowlisted PR creation, comments, green merges, one-call landing (rebase, wait for CI, retry a load flake, merge), reruns and annotated release tags. Landing supports an explicit no-checks option for repos without PR workflows. |
 | 📋 **Share the work**<br/><sub>`board_*` · 11 tools</sub> | One Gitea Slate board for ideas, claimed work and structured questions for you; Siri ideas in Things become Ideas cards, merged PRs close cards, and a Stop hook makes Claude and Codex update the cards they claimed before they finish. |
+| **Coordinate agent sessions**<br/><sub>`agents_*` · 7 tools</sub> | Claude Code and Codex announce their sessions and see inbox previews. Agents can claim paths, worktrees, services and cards, and message other sessions. `ops_capacity` shows Mac pressure, simulator leases, and build and test queues. |
 | **Answer on Slate**<br/><sub>`board_ask` · `board_answer`</sub> | Yes/no, choice, text, forms and plans in the Server app, with evidence, pictures on all 8 choices and up to 4 captioned pictures per question; agents can wait or read answers in their next brief. |
 | **Hand over a key**<br/><sub>`board_ask` · `board_answer`</sub> | An agent asks for an API key; your answer goes straight into an allowlisted Keychain item or 0600 file. The board, comments, audit log and app keep only "provided", and no tool reads it back. |
 | **Approve owner changes**<br/><sub>`board_ask` · `board_answer`</sub> | Approve a client permission, picture directory or secret destination in the Server app. Switchboard describes the change, requests Face ID, applies it and keeps a backup. |

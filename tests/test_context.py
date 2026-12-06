@@ -442,6 +442,7 @@ async def test_policy_example_cortex_ops_weather_and_git_reads(core, config):
     )
     assert [t["name"] for t in core.tools("cortex")] == [
         "activity_feed",
+        "agents_list",
         "approvals_answer",
         "approvals_pending",
         "board_answer",
@@ -466,6 +467,7 @@ async def test_policy_example_cortex_ops_weather_and_git_reads(core, config):
         "memory_search",
         "ops_alerts_status",
         "ops_brew_outdated",
+        "ops_capacity",
         "ops_health",
         "ops_pulse",
         "ops_service_history",

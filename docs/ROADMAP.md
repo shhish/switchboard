@@ -5,6 +5,16 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Agent presence and coordination (2026-12-06)
+
+- [x] Claude Code and Codex session hooks register and refresh presence, show
+  inbox previews, and release claims at exit. Local tools also support helper
+  sessions, overlapping claims and direct, card, repo, or broadcast messages.
+  Process start times detect reused PIDs, and stale sessions lose their claims.
+- [x] `ops_capacity` reads simulator leases, jobs, waiters and governor pressure
+  from file snapshots. Coordination uses existing board scopes. Capacity uses
+  the existing ops read scope.
+
 ## Functional privacy wedge detection (2026-11-29)
 
 - [x] `privacy-prompts` scans configured external volume roots in fresh children

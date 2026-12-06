@@ -6,6 +6,7 @@ import json
 import time
 from datetime import UTC, datetime
 
+from .agents import Agents
 from .alerts import AlertDelivery
 from .approvals import Approvals
 from .audit import Audit
@@ -34,6 +35,9 @@ class Core:
         from .domains import build_registry
 
         self.config = config
+        from . import host_pressure
+
+        host_pressure.GOVERNOR_FILE = config.capacity.get("governor_file")
         self.registry = registry or build_registry()
         self.skills = SkillCatalog()
         # Changes whenever a deploy changes any tool's name, schema or description, so
@@ -51,6 +55,7 @@ class Core:
         self.jobs = Jobs(self.storage)
         self.backends = Backends(config)
         self.board = Board(self)
+        self.agents = Agents(self.storage.db)
         from .elevate import Elevate, RootActions
 
         self.elevate = Elevate(config.elevate["socket"])
@@ -116,6 +121,10 @@ class Core:
                 self.memory.maintain()
             except Exception:
                 pass  # Optional memory housekeeping must not interrupt serving.
+            try:
+                self.agents.maintain()
+            except Exception:
+                pass  # Presence retention must not interrupt serving.
             try:
                 self.board.prune_ask_media(datetime.now(UTC))
             except Exception:

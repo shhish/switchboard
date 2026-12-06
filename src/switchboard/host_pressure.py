@@ -7,6 +7,31 @@ import re
 from . import hostcmd
 
 KERNEL_PRESSURE = "kern.memorystatus_vm_pressure_level"
+# A memory governor's status file (capacity.governor_file), set by Core. When it is
+# fresh its level wins: load average counts threads stalled on paging, so gating on it
+# livelocked work on 2026-12-06 while memory was the real constraint.
+GOVERNOR_FILE = None
+GOVERNOR_FRESH_SECONDS = 120
+
+
+def governor():
+    """(level, signals) from a fresh governor sample, or None."""
+    if GOVERNOR_FILE is None:
+        return None
+    from datetime import UTC, datetime
+
+    from .capacity import governor_status
+
+    status = governor_status(GOVERNOR_FILE)
+    level = status.get("level")
+    try:
+        sampled = datetime.fromisoformat(str(status.get("sampled_at")))
+        age = (datetime.now(UTC) - sampled).total_seconds()
+    except (TypeError, ValueError):
+        return None
+    if level not in {"ok", "busy", "critical"} or not 0 <= age <= GOVERNOR_FRESH_SECONDS:
+        return None
+    return level, status.get("signals", {})
 
 
 def reading(kernel, load_averages, cpu_count, swap):
@@ -23,16 +48,25 @@ def reading(kernel, load_averages, cpu_count, swap):
         if swap_mb.get("total") == 0
         else None
     )
-    return {
+    result = {
         "level": severity(kernel_level, load_per_core)[0],
         "kernel_level": kernel_level,
         "load_per_core": load_per_core,
         "swap_used_pct": swap_used_pct,
     }
+    if (sample := governor()) is not None:
+        result["source"] = "governor"
+        result["memorystatus_level"] = sample[1].get("memorystatus_level")
+        result["paging_per_s"] = sample[1].get("paging_per_s")
+    return result
 
 
 def severity(kernel_level, load_per_core):
-    # Evaluate both critical conditions before warnings; swap never affects status.
+    if (sample := governor()) is not None:
+        level = sample[0]
+        return level, None if level == "ok" else f"governor_{level}"
+    # Without a governor: evaluate both critical conditions before warnings; swap never
+    # affects status.
     if kernel_level == 4:
         return "critical", "memory_critical"
     if load_per_core is not None and load_per_core > 10:
