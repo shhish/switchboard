@@ -488,17 +488,28 @@ class Git:
                 return ref.lower()
             return await self.branch_sha(repo, ref)
 
-        commit = await resolve_head()
-        ci_info = await self.ci(repo, commit)
+        async def read():
+            return await self.ci(repo, await resolve_head())
 
-        while ci_info["state"] not in terminal_states:
-            now = self.clock()
-            remaining = deadline - now
+        # A slow runs listing or a stalled Gitea request is not "Gitea is down": keep
+        # polling until the deadline and report the last state seen (or time out).
+        ci_info = None
+        while True:
+            try:
+                ci_info = await read()
+            except CapabilityError as exc:
+                if exc.code not in ("backend_down", "backend_invalid"):
+                    raise
+                if self.clock() >= deadline:
+                    if ci_info is None:
+                        raise
+                    break
+            if ci_info is not None and ci_info["state"] in terminal_states:
+                break
+            remaining = deadline - self.clock()
             if remaining <= 0:
                 break
             await self.sleep(min(15, remaining))
-            commit = await resolve_head()
-            ci_info = await self.ci(repo, commit)
 
         waited_s = int(round(self.clock() - start_time))
         timed_out = ci_info["state"] not in terminal_states

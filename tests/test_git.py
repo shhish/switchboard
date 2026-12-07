@@ -1054,6 +1054,44 @@ async def test_ci_wait_success_after_pending_rounds(git_api):
     assert len(res["runs"]) == 1
 
 
+async def test_ci_wait_rides_out_transient_gitea_errors(git_api, monkeypatch):
+    core, state, _ = git_api
+    current_time = 1000.0
+    failures = 2
+
+    async def fake_sleep(seconds):
+        nonlocal current_time
+        current_time += seconds
+
+    core.git_sleep = fake_sleep
+    core.git_clock = lambda: current_time
+    state["runs"] = [run(status="completed", conclusion="success")]
+    state["combined"] = {
+        "state": "success",
+        "total_count": 1,
+        "statuses": [{"context": "ci", "status": "success"}],
+    }
+    backend = core.backends.gitea
+    request = backend.request
+
+    async def flaky(path, **kwargs):
+        nonlocal failures
+        if path.endswith(f"/commits/{A}/status") and failures:
+            failures -= 1
+            raise CapabilityError("backend_down", "gitea: unreachable or timed out")
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", flaky)
+    res = await call(git_api, "ci_wait", repo="project", number=1)
+    assert res["status"] == "ok" and res["state"] == "success", res
+    assert res["timed_out"] is False and res["waited_s"] == 30
+
+    # Down for the whole wait with nothing seen: still reported as unavailable.
+    failures = 10_000
+    res = await call(git_api, "ci_wait", repo="project", number=1, timeout_s=30)
+    assert res["outcome"] == "unavailable", res
+
+
 async def test_ci_wait_failure(git_api):
     core, state, _ = git_api
     state["runs"] = [run(status="completed", conclusion="failure")]
