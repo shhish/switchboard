@@ -79,10 +79,24 @@ cd "$REPO"
 SHA="$(git -c maintenance.auto=false rev-parse --short=12 HEAD)"
 DEST="$RELEASES/$SHA"
 
+# Test tools come from this checkout's .venv, or from the main checkout's when this is a
+# linked worktree without one. PYTHONPATH pins the tests to THIS checkout's code: a shared
+# .venv holds an editable install of the main checkout and would test other code.
+TEST_VENV="$REPO/.venv"
+if [ ! -x "$TEST_VENV/bin/pytest" ]; then
+  COMMON="$(git -c maintenance.auto=false rev-parse --path-format=absolute --git-common-dir)"
+  TEST_VENV="$(dirname "$COMMON")/.venv"
+fi
+if [ ! -x "$DEST/.venv/bin/sb" ] && [ ! -x "$TEST_VENV/bin/pytest" ]; then
+  echo "no test environment: run $PYTHON -m venv .venv && .venv/bin/pip install -e '.[dev]'" >&2
+  exit 1
+fi
+export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+
 if [ ! -x "$DEST/.venv/bin/sb" ]; then
-  echo "testing $SHA"
-  .venv/bin/pytest -q
-  .venv/bin/ruff check .
+  echo "testing $SHA with $TEST_VENV"
+  "$TEST_VENV/bin/pytest" -q
+  "$TEST_VENV/bin/ruff" check .
   # A venv records absolute paths, so build in place; a failed build is removed.
   rm -rf "$DEST"
   mkdir -p "$DEST"

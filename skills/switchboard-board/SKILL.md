@@ -13,6 +13,11 @@ Ideas and the general repo when no project fits. Open cards with the same repo a
 normalized title are returned as duplicates. Never move the owner's Ideas into
 Up next without being asked. The owner's priorities determine what is next.
 
+- Titles ≤70 characters. Name the work.
+- Prompts ≤120 characters. Write one standalone sentence or question.
+- Detail ≤400 characters. Put checks in evidence and longer context in the card body.
+- Card bodies ≤8000 characters. Lead with 1–3 short lines on what and why, then a blank line.
+
 1. Read `board_list {project?, column?, include_done?, limit?}` and, when needed,
    `board_card {card}`. Closed issues read as Done even before their physical
    column is updated. Done is hidden by default, and capped at 15 newest updates.
@@ -83,7 +88,8 @@ Automatic runs are owner-configured system work, audited with origin `system`.
 No agent scope or private policy is changed by enabling this code.
 
 Each run handles at most 20 captures, with actor `things` and a source marker in
-the notes. It commits a Things-ID-to-card receipt **before** completing the to-do.
+the notes. To-dos with titles over 70 characters stay open for rewriting.
+It commits a Things-ID-to-card receipt **before** completing the to-do.
 If completion fails, the next run retries completion using that card, even if the
 card has since closed. `imported` lists newly recorded mappings; `completed`
 counts confirmed completions; `skipped` includes reused receipts and captures

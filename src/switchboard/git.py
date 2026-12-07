@@ -22,6 +22,10 @@ TAG = r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?"
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
 
+class _LandReadTimeout(TimeoutError):
+    pass
+
+
 def invalid():
     raise CapabilityError("backend_invalid", "gitea: incomplete or invalid response")
 
@@ -644,8 +648,8 @@ class Git:
         repo = self.repo(args["repo"])
         number = args["number"]
         path = self.path(repo) + f"/pulls/{number}"
-        retries = args.get("flake_retries", 1)
-        deadline = self.clock() + args.get("timeout_s", 1800)
+        started = self.clock()
+        deadline = started + args.get("timeout_s", 1800)
         steps = []
 
         def step(kind, detail=""):
@@ -659,6 +663,40 @@ class Git:
         def done(status, **extra):
             return {"status": status, "repo": repo, "number": number, "steps": steps, **extra}
 
+        async def read_with_retry(call, read, *args):
+            delay = 5
+            while (remaining := deadline - self.clock()) > 0:
+                # Only retries are recorded: a step per poll would push the rebase and
+                # rerun steps out of the 40-step window during a long CI wait.
+                try:
+                    async with asyncio.timeout(remaining):
+                        return await read(*args)
+                except TimeoutError:
+                    break
+                except CapabilityError as exc:
+                    if exc.code not in ("backend_down", "backend_invalid"):
+                        step("backend_error", f"{call}: {exc.code}")
+                        raise
+                    step("backend_retry", call)
+                remaining = deadline - self.clock()
+                if remaining > 0:
+                    await self.sleep(min(delay, remaining))
+                    delay = min(delay * 2, 30)
+            raise _LandReadTimeout(f"gitea unreachable: {call}")
+
+        async def read_pr():
+            data = mapping(await self.api.request(path))
+            return data, self.pr_row(repo, data)
+
+        async def rebase():
+            step("rebase")
+            try:
+                await self.api.request(path + "/update", method="POST", params={"style": "rebase"})
+            except CapabilityError as exc:
+                # Up to date already, or a real conflict: the merge check below decides.
+                step("rebase_skipped", text(f"{exc.code}: {exc}", 120))
+            await self.sleep(5)
+
         async def load_level():
             if pressure is None:
                 return None
@@ -667,80 +705,77 @@ class Git:
             except Exception:
                 return None
 
-        started = self.clock()
+        retries = args.get("flake_retries", 1)
         rebases = 0
-        while True:
-            data = mapping(await self.api.request(path))
-            row = self.pr_row(repo, data)
-            if row["merged"]:
-                return done("merged", merged_sha=text(data.get("merge_commit_sha"), 64))
-            if row["state"] != "open":
-                return done("blocked", reason="PR is closed")
-            if rebases == 0 or not row["mergeable"]:
-                if rebases >= 3:
-                    return done("blocked", reason="still not mergeable after 3 rebases")
-                rebases += 1
-                try:
-                    await self.api.request(
-                        path + "/update", method="POST", params={"style": "rebase"}
-                    )
-                    step("rebase")
-                except CapabilityError as exc:
-                    # Up to date already, or a real conflict: the merge check below decides.
-                    step("rebase_skipped", exc.code)
-                await self.sleep(5)
-                continue
-            ci = await self.ci(repo, row["head_sha"])
-            while ci["state"] in ("pending", "unknown"):
-                if self.clock() >= deadline:
-                    return done("timeout", reason="CI did not finish", sha=row["head_sha"])
-                await self.sleep(20)
-                ci = await self.ci(repo, row["head_sha"])
-            step("ci", ci["state"])
-            if ci["state"] == "failure":
-                failed = [r["id"] for r in ci["runs"] if r.get("conclusion") == "failure"]
-                if retries <= 0 or not failed:
-                    return done("ci_failed", sha=row["head_sha"], failed_runs=failed[:10])
-                # Only spend a retry once the Mac is no longer critical: load flakes repeat.
-                while await load_level() == "critical":
-                    if self.clock() >= deadline:
-                        return done("timeout", reason="host pressure stayed critical")
-                    step("wait_pressure")
-                    await self.sleep(30)
-                retries -= 1
-                for run_id in failed[:5]:
-                    await self.api.request(
-                        self.path(repo) + f"/actions/runs/{run_id}/rerun-failed-jobs", payload={}
-                    )
-                step("rerun", ",".join(map(str, failed[:5])))
-                await self.sleep(20)
-                continue
-            try:
-                merged = await self.pr_merge(
-                    {
-                        "repo": repo,
-                        "number": number,
-                        "method": args.get("method", "merge"),
-                        "delete_branch": args.get("delete_branch", True),
-                        "allow_no_checks": args.get("allow_no_checks", False),
-                    }
-                )
-            except CapabilityError as exc:
-                if exc.code in ("git_merge_denied", "backend_error") and rebases < 3:
-                    step("merge_refused", exc.code)
+        try:
+            while True:
+                data, row = await read_with_retry("pr_read", read_pr)
+                if row["merged"]:
+                    return done("merged", merged_sha=text(data.get("merge_commit_sha"), 64))
+                if row["state"] != "open":
+                    return done("blocked", reason="PR is closed")
+                if rebases == 0 or not row["mergeable"]:
+                    if rebases >= 3:
+                        return done("blocked", reason="still not mergeable after 3 rebases")
                     rebases += 1
-                    try:
-                        await self.api.request(
-                            path + "/update", method="POST", params={"style": "rebase"}
-                        )
-                        step("rebase")
-                    except CapabilityError as inner:
-                        step("rebase_skipped", inner.code)
-                    await self.sleep(5)
+                    await rebase()
                     continue
-                return done("blocked", reason=exc.code)
-            step("merged", merged["merged_sha"])
-            return done("merged", merged_sha=merged["merged_sha"])
+                head_sha = row["head_sha"]
+                ci = await read_with_retry("ci_read", self.ci, repo, head_sha)
+                while ci["state"] in ("pending", "unknown"):
+                    await self.sleep(min(20, max(0, deadline - self.clock())))
+                    if self.clock() >= deadline:
+                        return done("timeout", reason="CI did not finish", sha=head_sha)
+                    ci = await read_with_retry("ci_read", self.ci, repo, head_sha)
+                step("ci", ci["state"])
+                if ci["state"] == "failure":
+                    failed = [r["id"] for r in ci["runs"] if r.get("conclusion") == "failure"]
+                    if retries <= 0 or not failed:
+                        return done("ci_failed", sha=head_sha, failed_runs=failed[:10])
+                    # Only spend a retry once the Mac is no longer critical: load flakes repeat.
+                    while await load_level() == "critical":
+                        if self.clock() >= deadline:
+                            return done("timeout", reason="host pressure stayed critical")
+                        step("wait_pressure")
+                        await self.sleep(30)
+                    retries -= 1
+                    for run_id in failed[:5]:
+                        step("rerun", str(run_id))
+                        await self.api.request(
+                            self.path(repo) + f"/actions/runs/{run_id}/rerun-failed-jobs",
+                            payload={},
+                        )
+                    await self.sleep(20)
+                    continue
+                step("merge")
+                try:
+                    merged = await self.pr_merge(
+                        {
+                            "repo": repo,
+                            "number": number,
+                            "method": args.get("method", "merge"),
+                            "delete_branch": args.get("delete_branch", True),
+                            "allow_no_checks": args.get("allow_no_checks", False),
+                        }
+                    )
+                except CapabilityError as exc:
+                    data, row = await read_with_retry("pr_read", read_pr)
+                    if row["merged"]:
+                        merged_sha = text(data.get("merge_commit_sha"), 64)
+                        step("merged_after_error", exc.code)
+                        return done("merged", merged_sha=merged_sha)
+                    if exc.code in ("git_merge_denied", "backend_error") and rebases < 3:
+                        step("merge_refused", exc.code)
+                        rebases += 1
+                        await rebase()
+                        continue
+                    return done("blocked", reason=exc.code)
+                step("merged", merged["merged_sha"])
+                return done("merged", merged_sha=merged["merged_sha"])
+        except _LandReadTimeout as exc:
+            return done("timeout", reason=str(exc))
+        except CapabilityError as exc:
+            return done("blocked", reason=exc.code)
 
     async def tag_create(self, args):
         repo = self.repo(args["repo"])

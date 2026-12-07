@@ -10,6 +10,7 @@ from urllib.parse import quote
 import aiohttp
 
 from .auth import CLIENTS, Tokens, create_token, read_token
+from .client_timeout import DEFAULT_TIMEOUT_S, request_timeout_s
 from .config import Config
 from .domains import build_registry
 from .errors import CapabilityError
@@ -114,8 +115,13 @@ def correlation_headers():
 
 async def request(config, client, method, path, args=None):
     token = read_token(config.token_dir / f"{client}.token")
+    timeout_s = (
+        request_timeout_s(args)
+        if method == "POST" and path.startswith("/v1/call/")
+        else DEFAULT_TIMEOUT_S
+    )
     async with aiohttp.ClientSession(
-        trust_env=False, timeout=aiohttp.ClientTimeout(total=60)
+        trust_env=False, timeout=aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT_S)
     ) as session:
         async with session.request(
             method,
@@ -123,6 +129,7 @@ async def request(config, client, method, path, args=None):
             json=args,
             headers={"Authorization": "Bearer " + token, **correlation_headers()},
             allow_redirects=False,
+            timeout=aiohttp.ClientTimeout(total=timeout_s),
         ) as response:
             if response.status >= 300:
                 raise CapabilityError("server_error", f"Server returned HTTP {response.status}")

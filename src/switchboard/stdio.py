@@ -9,10 +9,19 @@ from pathlib import Path
 import aiohttp
 
 from .auth import local_url, read_token
+from .client_timeout import DEFAULT_TIMEOUT_S, request_timeout_s
 from .protocol import error_response, request_headers
 from .server import CATALOG_HEADER, MAX_REQUEST, load_json
 
 MAX_RESPONSE = 2 * 1024 * 1024
+
+
+def _mcp_timeout_s(message: object) -> int:
+    if isinstance(message, dict) and message.get("method") == "tools/call":
+        params = message.get("params")
+        if isinstance(params, dict):
+            return request_timeout_s(params.get("arguments"))
+    return DEFAULT_TIMEOUT_S
 
 
 async def run_stdio(url: str, token_file: Path) -> int:
@@ -37,7 +46,7 @@ async def run_stdio(url: str, token_file: Path) -> int:
             sys.stdout.flush()
 
     async with aiohttp.ClientSession(
-        trust_env=False, timeout=aiohttp.ClientTimeout(total=60)
+        trust_env=False, timeout=aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT_S)
     ) as session:
 
         async def forward(message, request_version):
@@ -52,7 +61,11 @@ async def run_stdio(url: str, token_file: Path) -> int:
                 }
                 async with slots:
                     async with session.post(
-                        url, json=message, headers=headers, allow_redirects=False
+                        url,
+                        json=message,
+                        headers=headers,
+                        allow_redirects=False,
+                        timeout=aiohttp.ClientTimeout(total=_mcp_timeout_s(message)),
                     ) as response:
                         if response.status == 202:
                             return

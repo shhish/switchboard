@@ -4,8 +4,11 @@ import os
 import sys
 from pathlib import Path
 
+import aiohttp
 import pytest
 
+from switchboard.cli import execute, parser
+from switchboard.client_timeout import request_timeout_s
 from switchboard.domains import build_registry
 from switchboard.protocol import (
     CAPABILITIES_KEY,
@@ -15,6 +18,7 @@ from switchboard.protocol import (
     request_headers,
     server_instructions,
 )
+from switchboard.stdio import run_stdio
 
 from .conftest import bearer
 
@@ -187,6 +191,71 @@ async def test_stdio_subprocess_round_trip_both_eras(server, config):
     assert "resultType" not in replies[2]["result"]
     assert replies[3]["result"]["resultType"] == "complete"
     assert replies[4]["result"]["structuredContent"]["accessory"]["id"] == "a1"
+
+
+async def test_stdio_tools_call_request_timeout(server, config, monkeypatch, capsys):
+    _, url, _ = server
+    post = aiohttp.ClientSession.post
+    timeouts = {}
+
+    def record_post(session, url, **kwargs):
+        timeouts[kwargs["json"]["id"]] = (session.timeout.total, kwargs["timeout"].total)
+        return post(session, url, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", record_post)
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as stdin:
+        monkeypatch.setattr(sys, "stdin", stdin)
+        with os.fdopen(write_fd, "w") as writer:
+            for request_id, arguments in enumerate(
+                ({"timeout_s": 280}, {}, {"timeout_s": True}), 1
+            ):
+                request = message(
+                    "tools/call", request_id=request_id, name="board_ask_wait", arguments=arguments
+                )
+                writer.write(json.dumps(request) + "\n")
+            writer.write(
+                json.dumps(message("ping", request_id=4, arguments={"timeout_s": 600})) + "\n"
+            )
+        assert await run_stdio(url + "/mcp", config.token_dir / "codex.token") == 0
+
+    assert timeouts == {1: (60, 310), 2: (60, 60), 3: (60, 60), 4: (60, 60)}
+    assert len(capsys.readouterr().out.splitlines()) == 4
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"timeout_s": 600}, 630),
+        ({"timeout_s": 9000}, 3700),
+        ({"timeout_s": 10}, 60),
+        ({"timeout_s": -40}, 60),
+        ({"timeout_s": True}, 60),
+        ({"timeout_s": "600"}, 60),
+        ({"timeout_s": 600.0}, 60),
+        ({}, 60),
+        ([], 60),
+    ],
+)
+def test_cli_request_timeout_selection(arguments, expected):
+    assert request_timeout_s(arguments) == expected
+
+
+@pytest.mark.parametrize(("arguments", "expected"), [({"timeout_s": 600}, 630), ({}, 60)])
+async def test_cli_call_passes_request_timeout(server, config, monkeypatch, arguments, expected):
+    request = aiohttp.ClientSession.request
+    timeouts = []
+
+    def record_request(session, method, url, **kwargs):
+        timeouts.append((session.timeout.total, kwargs["timeout"].total))
+        return request(session, method, url, **kwargs)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "request", record_request)
+    args = parser().parse_args(
+        ["--client", "codex", "call", "git_ci_wait", "--json", json.dumps(arguments)]
+    )
+    await execute(args, config)
+    assert timeouts == [(60, expected)]
 
 
 def test_annotations_and_manifest_documentation():

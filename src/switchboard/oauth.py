@@ -489,7 +489,8 @@ class OAuth:
                 {
                     "card": card,
                     "kind": "confirm",
-                    "prompt": canonical["summary"] + ". Check the code matches.",
+                    "prompt": f"Allow the sign-in with code {row['pairing']}?",
+                    "detail": canonical["summary"][:350] + ". Check the code matches.",
                     "action": action,
                     "yes_label": "Allow sign-in",
                     "no_label": "Deny",

@@ -11,6 +11,7 @@ from aiohttp import web
 
 from switchboard import gitea, hostcmd
 from switchboard.config import Config, validate_git
+from switchboard.errors import CapabilityError
 from switchboard.git import Git
 
 from .conftest import change_policy, running_app
@@ -1211,7 +1212,141 @@ async def test_land_rebases_waits_and_merges(git_api):
     result = await land(git_api)
     assert result["status"] == "merged" and result["merged_sha"] == B
     assert state["updates"] == 1
-    assert [s["step"] for s in result["steps"]] == ["rebase", "ci", "merged"]
+    # Plain reads are not steps; only retries are.
+    assert [s["step"] for s in result["steps"]] == ["rebase", "ci", "merge", "merged"]
+
+
+@pytest.mark.parametrize(
+    ("call_name", "failing_read", "code"),
+    [
+        ("pr_read", 2, "backend_down"),  # The first PR read is job preflight.
+        ("ci_read", 1, "backend_invalid"),
+        ("ci_read", 2, "backend_down"),  # The second CI read is a poll.
+    ],
+)
+async def test_land_retries_transient_reads(git_api, monkeypatch, call_name, failing_read, code):
+    core, state, _ = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    failure_path = "/pulls/1" if call_name == "pr_read" else f"/commits/{A}/status"
+    reads = 0
+    if call_name == "ci_read" and failing_read == 2:
+        state["runs"] = [run(status="in_progress", conclusion="")]
+
+    async def flaky(path, **kwargs):
+        nonlocal reads
+        if path.endswith(failure_path):
+            reads += 1
+            if reads == failing_read:
+                state["runs"] = [run()]
+                raise CapabilityError(code, "gitea: transient failure")
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", flaky)
+    result = await land(git_api)
+    assert result["status"] == "merged" and result["merged_sha"] == B
+    steps = result["steps"]
+    retry = next(i for i, step in enumerate(steps) if step["step"] == "backend_retry")
+    assert steps[retry]["detail"] == call_name
+    assert not any(step["step"] in ("pr_read", "ci_read") for step in steps)
+
+
+@pytest.mark.parametrize("code", ["backend_down", "backend_error"])
+async def test_land_verifies_merge_after_error(git_api, monkeypatch, code):
+    core, state, _ = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    failed_verification = False
+
+    async def failed_response(path, **kwargs):
+        nonlocal failed_verification
+        if path.endswith("/merge"):
+            await request(path, **kwargs)
+            raise CapabilityError(code, "gitea: lost merge response")
+        if path.endswith("/pulls/1") and state["pr"]["merged"] and not failed_verification:
+            failed_verification = True
+            raise CapabilityError("backend_down", "gitea: lost PR response")
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", failed_response)
+    result = await land(git_api)
+    assert result["status"] == "merged" and result["merged_sha"] == B
+    assert [(s["step"], s["detail"]) for s in result["steps"][-4:]] == [
+        ("ci", "success"),
+        ("merge", ""),
+        ("backend_retry", "pr_read"),
+        ("merged_after_error", code),
+    ]
+    assert sum(c["path"].endswith("/merge") for c in writes(git_api)) == 1
+    assert state["updates"] == 1
+
+
+async def test_land_rebases_if_gitea_refuses_merge(git_api, monkeypatch):
+    core, state, _ = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    refused = False
+
+    async def refuse_once(path, **kwargs):
+        nonlocal refused
+        if path.endswith("/merge") and not refused:
+            refused = True
+            raise CapabilityError("backend_error", "gitea: HTTP 409")
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", refuse_once)
+    result = await land(git_api)
+    assert result["status"] == "merged" and state["updates"] == 2
+    steps = [s["step"] for s in result["steps"]]
+    first_merge = steps.index("merge")
+    assert steps[first_merge : first_merge + 3] == ["merge", "merge_refused", "rebase"]
+
+
+@pytest.mark.parametrize(("call_name", "offset"), [("pr_read", 0), ("ci_read", 5)])
+async def test_land_times_out_when_gitea_stays_down(git_api, monkeypatch, call_name, offset):
+    core, _, _ = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    failure_path = "/pulls/1" if call_name == "pr_read" else f"/commits/{A}/status"
+    preflight = True
+
+    async def down(path, **kwargs):
+        nonlocal preflight
+        if path.endswith(failure_path):
+            if call_name == "ci_read" or not preflight:
+                raise CapabilityError("backend_down", "gitea: unreachable")
+            preflight = False
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", down)
+    result = await land(git_api, timeout_s=120)
+    assert result["status"] == "timeout" and result["reason"] == f"gitea unreachable: {call_name}"
+    retries = [s for s in result["steps"] if s["step"] == "backend_retry"]
+    assert [(s["at_s"] - offset, s["detail"]) for s in retries] == [
+        (seconds, call_name) for seconds in (0, 5, 15, 35, 65, 95)
+    ]
+    assert core.git_clock() == 120
+
+
+async def test_land_keeps_progress_on_nonretryable_read_error(git_api):
+    _, state, _ = git_api
+    state["overrides"][f"/repos/example/project/commits/{A}/status"] = 404
+    result = await land(git_api)
+    assert (result["status"], result["reason"]) == ("blocked", "not_found")
+    assert (result["steps"][-1]["step"], result["steps"][-1]["detail"]) == (
+        "backend_error",
+        "ci_read: not_found",
+    )
+    assert "backend_retry" not in [s["step"] for s in result["steps"]]
+
+
+async def test_land_rebase_skipped_includes_gitea_error_message(git_api):
+    _, state, _ = git_api
+    state["overrides"]["/repos/example/project/pulls/1/update"] = 409
+    result = await land(git_api)
+    assert result["status"] == "merged"
+    skipped = next(s for s in result["steps"] if s["step"] == "rebase_skipped")
+    assert skipped["detail"] == "backend_error: gitea: HTTP 409"
 
 
 @pytest.mark.parametrize("allow", [None, False, True])

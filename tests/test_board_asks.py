@@ -188,11 +188,51 @@ async def test_create_invalid_kind_arguments(asks, kind, extra):
 
 
 @pytest.mark.parametrize(
+    "field,limit,remainder",
+    [("prompt", 120, "detail"), ("detail", 400, "the card body")],
+)
+async def test_ask_text_limits(asks, field, limit, remainder):
+    args = {"card": "project#1", "kind": "confirm", "prompt": "Proceed?", field: "é" * limit}
+    created = await call(asks, "ask", **args)
+    assert created["ask"][field] == args[field]
+
+    asks[2].clear()
+    args[field] += "é"
+    rejected = await Protocol(asks[0]).dispatch(
+        "tools/call", {"name": "board_ask", "arguments": args}, "codex", False
+    )
+    assert rejected["isError"]
+    assert rejected["structuredContent"]["error"] == {
+        "code": "invalid_arguments",
+        "message": f"arguments.{field} is {limit + 1} characters, limit {limit}; rewrite it "
+        f"shorter; put the rest in {remainder}",
+        "retryable": False,
+    }
+    assert not asks[2]
+
+
+@pytest.mark.parametrize(
+    "prompt", ["Review the changes. Proceed?", "Proceed? Wait?", "続けますか？待ちますか？"]
+)
+async def test_ask_rejects_multiple_sentences(asks, prompt):
+    result = await call(asks, "ask", card="project#1", kind="confirm", prompt=prompt)
+    assert result["error"]["code"] == "invalid_arguments"
+    assert result["error"]["message"] == (
+        "prompt must be one sentence or question; rewrite it shorter; put the rest in detail"
+    )
+    assert not asks[2]
+
+
+@pytest.mark.parametrize("prompt", ["Install v2.1 for Dr. Lee?", "続けますか？！"])
+async def test_ask_allows_single_question_with_punctuation(asks, prompt):
+    result = await call(asks, "ask", card="project#1", kind="confirm", prompt=prompt)
+    assert result["ask"]["prompt"] == prompt
+
+
+@pytest.mark.parametrize(
     "extra",
     [
         {"prompt": " "},
-        {"prompt": "x" * 301},
-        {"detail": "x" * 2001},
         {"detail": "\x00"},
         {"asker": "cortex"},
         {"unexpected": True},
@@ -719,21 +759,24 @@ async def test_large_forms_fit_advertised_result_budgets(asks):
     ]
     answer = {"values": {f"field{n}": "🟢" * 2000 for n in range(8)}}
     spec = core.board.ask_spec(
-        {"kind": "form", "prompt": "🟢" * 300, "detail": "🟢" * 2000, "fields": fields}
+        {"kind": "form", "prompt": "🟢" * 120, "detail": "🟢" * 400, "fields": fields}
     )
+    legacy = {**spec, "prompt": "🟢" * 300, "detail": "🟢" * 2000}
     stamp = datetime.now(UTC).isoformat()
     with core.storage.db as db:
         for n in range(10):
             db.execute(
                 "INSERT INTO board_asks VALUES (?, 1001, 'project#1', 'codex', 'form', "
                 "?, 'answered', 'Ideas', ?, ?, 'cortex', ?)",
-                (f"ask_{n:016x}", json.dumps(spec), stamp, stamp, json.dumps(answer)),
+                (f"ask_{n:016x}", json.dumps(legacy), stamp, stamp, json.dumps(answer)),
             )
     result = await call(asks, "card", card="project#1")
     assert result["truncated"] and 0 < len(result["asks"]) < 10
     assert len(json.dumps(result)) <= core.registry.capabilities["board_card"].max_result_chars
     waited = await call(asks, "ask_wait", ask_id="ask_" + "0" * 16)
     assert not waited["timed_out"] and waited["ask"]["answer"] == answer
+    assert waited["ask"]["prompt"] == legacy["prompt"]
+    assert waited["ask"]["detail"] == legacy["detail"]
     assert len(json.dumps(waited)) <= core.registry.capabilities["board_ask_wait"].max_result_chars
     created = await call(
         asks,
@@ -770,9 +813,8 @@ async def test_large_open_forms_bound_list_with_counts_intact(asks):
         }
         for n in range(8)
     ]
-    spec = core.board.ask_spec(
-        {"kind": "form", "prompt": "🟢" * 300, "detail": "🟢" * 2000, "fields": fields}
-    )
+    spec = core.board.ask_spec({"kind": "form", "prompt": "Choose values", "fields": fields})
+    spec.update(prompt="🟢" * 300, detail="🟢" * 2000)  # Exercise legacy persisted asks.
     stamp = datetime.now(UTC).isoformat()
     with core.storage.db as db:
         for n in range(1, 11):

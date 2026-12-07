@@ -186,8 +186,9 @@ class Monitor:
             {
                 "card": settings["card"],
                 "kind": "confirm",
-                "prompt": "Drives can't be read because macOS privacy checks are stuck. "
-                "Restart those checks? This needs Face ID in the Server app, with no reboot.",
+                "prompt": "Reset the stuck macOS privacy checks for external drives?",
+                "detail": "The Mac can't read the drives. The reset needs Face ID in the "
+                "Server app and runs without a reboot.",
                 "yes_label": "Reset privacy checks",
                 "action": {"type": "run_as_root", "recipe": "privacy-reset"},
                 "evidence": [{"label": "Privacy incident", "value": incident, "state": "done"}],

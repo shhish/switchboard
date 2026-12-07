@@ -16,14 +16,19 @@ from pathlib import Path
 from . import handover
 from .ask_actions import apply_action, validate_action
 from .auth import private_dir
-from .domains.board import ASK_MEDIA_MAX_BYTES, COLUMNS
+from .domains.board import ASK_DETAIL, ASK_MEDIA_MAX_BYTES, ASK_PROMPT, CARD_TITLE, COLUMNS
 from .domains.common import sanitize_text
 from .errors import CapabilityError
 from .execution import Execution
 from .git import Git, invalid, mapping
 from .memory import CALL_CONTEXT
+from .schema import validate
 
 CACHE_SECONDS = 300
+SENTENCE_BREAK = re.compile(
+    r"""(?:[!?]+|(?<!\b[A-Z])(?<!(?i:\bMr|\bMs|\bDr|\bvs))(?<!(?i:\be\.g|\bi\.e))\.)"""
+    r"""["'”’)\]]*\s+\S|[。！？]+["'”’）】]*\s*[^。！？"'”’）】\s]"""
+)
 
 
 def text(value, limit=200):
@@ -38,6 +43,12 @@ def positive(value):
 
 def title_key(value):
     return " ".join(value.split()).casefold()
+
+
+def validate_card_title(title):
+    validate(title, CARD_TITLE, "title")
+    if not text(title):
+        raise CapabilityError("invalid_arguments", "Title must not be blank")
 
 
 class Board:
@@ -367,8 +378,12 @@ class Board:
     async def add(self, client, args):
         repo = self.repo(args.get("repo"))
         self.core.policy.require_git_repo(repo)
-        if not text(args["title"]):
-            raise CapabilityError("invalid_arguments", "Title must not be blank")
+        if client == "things":
+            # Imported from the owner's Things list, already checked at 1-200 characters.
+            if not text(args["title"]):
+                raise CapabilityError("invalid_arguments", "Title must not be blank")
+        else:
+            validate_card_title(args["title"])
         column = args.get("column", "Ideas")
         async with self._write_lock:
             board, rows, partial = await self.snapshot()
@@ -472,6 +487,17 @@ class Board:
             raise CapabilityError("invalid_arguments", "Ask text must not be blank")
         return value
 
+    def ask_prompt(self, value):
+        validate(value, ASK_PROMPT, "prompt")
+        prompt = self.nonblank(value, ASK_PROMPT["maxLength"])
+        if SENTENCE_BREAK.search(prompt):
+            raise CapabilityError(
+                "invalid_arguments",
+                "prompt must be one sentence or question; rewrite it shorter; "
+                "put the rest in detail",
+            )
+        return prompt
+
     def ask_spec(self, args):
         kind = args["kind"]
         option_args = {
@@ -495,9 +521,13 @@ class Board:
         }[kind]
         if (option_args | {"fields", "steps"}) & args.keys() - allowed:
             raise CapabilityError("invalid_arguments", "Arguments do not match the ask kind")
+        detail = None
+        if "detail" in args:
+            validate(args["detail"], ASK_DETAIL, "detail")
+            detail = self.nonblank(args["detail"], ASK_DETAIL["maxLength"])
         spec = {
-            "prompt": self.nonblank(args["prompt"], 300),
-            "detail": self.nonblank(args["detail"], 2000) if "detail" in args else None,
+            "prompt": self.ask_prompt(args["prompt"]),
+            "detail": detail,
             "options": [],
             "pictures": [
                 {
@@ -969,7 +999,7 @@ class Board:
             (recipe,),
         ).fetchall()
 
-    async def ask(self, client, args, *, signin=False):
+    async def ask(self, client, args, *, signin=False, root_reason=None):
         if args.get("action", {}).get("type") == "approve_signin" and not signin:
             raise CapabilityError("invalid_arguments", "Sign-in asks are server-created only")
         spec = self.ask_spec(args)
@@ -1035,7 +1065,7 @@ class Board:
             if spec.get("action", {}).get("type") == "run_as_root":
                 from .elevate import sign_action
 
-                sign_action(spec["action"], ask_id, client, spec["prompt"])
+                sign_action(spec["action"], ask_id, client, root_reason or spec["prompt"])
             try:
                 self.copy_pictures(ask_id, pictures)
                 if column != "Needs you":
@@ -1472,6 +1502,7 @@ class Board:
                 ).fetchone()
                 if receipt is None:
                     title = todo["name"]
+                    # The owner's own to-do: never refused for length, only blank or absurd.
                     if not text(title) or len(title) > 200:
                         result["skipped"] += 1
                         raise CapabilityError(

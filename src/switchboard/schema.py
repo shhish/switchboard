@@ -1,7 +1,8 @@
 """Small JSON Schema subset used by this catalog; no implicit type coercion.
 
 Supported: type, properties, required, additionalProperties, enum, oneOf, not,
-items, pattern, length/item bounds, numeric bounds. Unsupported keywords fail at registration.
+items, pattern, length/item bounds, numeric bounds, and x-maxLengthHint for rewrite guidance.
+Unsupported keywords fail at registration.
 """
 
 import math
@@ -20,6 +21,7 @@ KEYWORDS = {
     "items",
     "minLength",
     "maxLength",
+    "x-maxLengthHint",
     "pattern",
     "minItems",
     "maxItems",
@@ -46,6 +48,10 @@ def string(max_length=256):
 def check_schema(schema):
     if set(schema) - KEYWORDS:
         raise ValueError("Unsupported schema keyword")
+    if "x-maxLengthHint" in schema and (
+        "maxLength" not in schema or not isinstance(schema["x-maxLengthHint"], str)
+    ):
+        raise ValueError("Schema x-maxLengthHint requires a string hint and maxLength")
     if "pattern" in schema:
         if not isinstance(schema["pattern"], str):
             raise ValueError("Schema pattern must be a string")
@@ -121,9 +127,17 @@ def validate(value, schema, path="arguments"):
         for item in value:
             validate(item, schema.get("items", {}), path + "[]")
     if isinstance(value, str):
+        limit = schema.get("maxLength", math.inf)
+        if len(value) > limit:
+            if hint := schema.get("x-maxLengthHint"):
+                raise CapabilityError(
+                    "invalid_arguments",
+                    f"{path} is {len(value)} characters, limit {limit}; rewrite it shorter; {hint}",
+                )
+            fail()
         if "pattern" in schema and re.search(schema["pattern"], value) is None:
             fail()
-        if not schema.get("minLength", 0) <= len(value) <= schema.get("maxLength", math.inf):
+        if len(value) < schema.get("minLength", 0):
             fail()
     if type(value) in (int, float):
         if not schema.get("minimum", -math.inf) <= value <= schema.get("maximum", math.inf):

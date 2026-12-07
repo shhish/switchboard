@@ -4,11 +4,16 @@ import json
 from pathlib import Path
 
 from .. import elevate
+from ..errors import CapabilityError
 from ..schema import obj, string
 from .board import ASK, ASK_ID, CARD_REF, ROOT_ARGS, ROOT_KEY, ROOT_STEPS, ROOT_TIMEOUT
 from .common import array
 
-REASON = string(300)
+REASON = {
+    **string(300),
+    "description": "Plain reason, at most 300 characters. Use one sentence of at most "
+    "120 characters to show it as the Slate prompt. Longer context appears in ask detail.",
+}
 
 
 async def root_card(core, client, card=None):
@@ -21,9 +26,11 @@ async def root_card(core, client, card=None):
 
 
 async def request(core, client, args):
-    reason = args["reason"]
-    if not reason.strip():
-        elevate.invalid("Give a plain reason for the root request")
+    reason = core.board.nonblank(args["reason"], REASON["maxLength"])
+    try:
+        question = {"prompt": core.board.ask_prompt(reason)}
+    except CapabilityError:
+        question = {"prompt": "Approve this root request?", "detail": reason}
     action = {
         "type": "run_as_root",
         **{k: v for k, v in args.items() if k not in {"card", "reason"}},
@@ -32,7 +39,9 @@ async def request(core, client, args):
     await validate(core, action)
     card = await root_card(core, client, args.get("card"))
     result = await core.board.ask(
-        client, {"card": card, "kind": "confirm", "prompt": reason, "action": action}
+        client,
+        {"card": card, "kind": "confirm", "action": action, **question},
+        root_reason=reason,
     )
     return {"status": "ok", "ask": result["ask"]}
 

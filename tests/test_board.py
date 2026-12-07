@@ -299,11 +299,41 @@ async def test_concurrent_adds_share_duplicate_guard(board_api):
 
 
 @pytest.mark.parametrize(
+    "field,limit,remainder",
+    [("title", 70, "body"), ("body", 8000, "a card comment")],
+)
+async def test_add_text_limits(board_api, field, limit, remainder):
+    args = {"title": "New card", field: "é" * limit}
+    accepted = await call(board_api, "add", **args)
+    assert accepted["status"] == "ok"
+    assert next(
+        row[2][field] for row in writes(board_api[2]) if field in (row[2] or {})
+    ).startswith(args[field])
+
+    board_api[2].clear()
+    args[field] += "é"
+    rejected = await call(board_api, "add", **args)
+    assert rejected["error"]["code"] == "invalid_arguments"
+    assert rejected["error"]["message"] == (
+        f"arguments.{field} is {limit + 1} characters, limit {limit}; rewrite it shorter; "
+        f"put the rest in {remainder}"
+    )
+    assert not board_api[2]
+
+
+async def test_read_legacy_long_title(board_api):
+    title = "Legacy " + "x" * 193
+    board_api[1]["issues"][1]["title"] = title
+    detail = await call(board_api, "card", card="project#1")
+    listing = await call(board_api, "list")
+    assert detail["title"] == grouped(listing)["Ideas"]["cards"][0]["title"] == title
+
+
+@pytest.mark.parametrize(
     "args",
     [
         {"title": "Done", "column": "Done"},
         {"title": " "},
-        {"title": "x" * 201},
         {"title": "No", "repo": "other/project"},
     ],
 )

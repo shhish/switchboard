@@ -423,8 +423,9 @@ async def test_signin_action_and_phone_denial(board_api):
     stored = oauth.request(row["id"])
     ask = core.board.ask_row(stored["ask_id"])
     spec = json.loads(ask["spec"])
+    assert spec["prompt"] == f"Allow the sign-in with code {row['pairing']}?"
     for value in (row["pairing"], "Example", "claude.ai", "remote"):
-        assert value in spec["prompt"]
+        assert value in spec["action"]["summary"]
     result = await core.call(
         "cortex", "board_answer", {"ask_id": ask["ask_id"], "answer": {"choice": ["yes"]}}
     )

@@ -10,6 +10,31 @@ ID = {"type": "integer", "minimum": 1}
 S = string(200)
 COLUMN = {"type": "string", "enum": list(COLUMNS)}
 CARD_REF = string(240)
+CARD_TITLE = {
+    **string(70),
+    "description": "Name the work in at most 70 characters. Put the summary in body.",
+    "x-maxLengthHint": "put the rest in body",
+}
+CARD_BODY = {
+    "type": "string",
+    "maxLength": 8000,
+    "description": "At most 8000 characters. Lead with 1–3 short lines on what and why. "
+    "Put details after a blank line.",
+    "x-maxLengthHint": "put the rest in a card comment",
+}
+ASK_PROMPT = {
+    **string(120),
+    "description": "One standalone sentence or question, at most 120 characters. The owner "
+    "should be able to answer without opening the card. Put context in detail and checks in "
+    "evidence.",
+    "x-maxLengthHint": "put the rest in detail",
+}
+ASK_DETAIL = {
+    **string(400),
+    "description": "Brief context for the question, at most 400 characters. Put extended "
+    "context in the card body and checks in evidence.",
+    "x-maxLengthHint": "put the rest in the card body",
+}
 NULL_TEXT = {"type": ["string", "null"], "maxLength": 200}
 ASK_ID = {**string(20), "pattern": r"^ask_[0-9a-f]{16}$"}
 LOCAL_ID = {**string(32), "pattern": r"^[a-z0-9][a-z0-9_-]{0,31}$"}
@@ -411,13 +436,15 @@ def register(registry):
         "board_add",
         "Add Slate card",
         "Slate card creation. Use when capturing an idea or follow-up. Requires board:write, "
-        "an allowlisted repo and title up to 200 characters; body up to 8000. Repo defaults to the "
-        "general repo and column to Ideas; Done is forbidden. Returns sanitized untrusted summary "
-        "and duplicate flag; matching open repo/title creates nothing. Otherwise non-idempotent.",
+        "allowlisted repo, title ≤70 characters and body ≤8000. Lead with 1–3 short lines "
+        "(what and why), then details after a blank line. Defaults to general repo and Ideas. "
+        "Done is unavailable. "
+        "Returns sanitized untrusted summary and duplicate flag. Non-idempotent except for "
+        "matching open repo/title.",
         {
-            "title": string(200),
+            "title": CARD_TITLE,
             "repo": string(201),
-            "body": {"type": "string", "maxLength": 8000},
+            "body": CARD_BODY,
             "column": {"type": "string", "enum": list(COLUMNS[:-1])},
         },
         {**SUMMARY, "duplicate": B},
@@ -460,9 +487,9 @@ def register(registry):
         "board_ask",
         "Ask the owner on Slate",
         "Slate structured questions. Use when the owner must decide or supply values. "
-        "Requires board:write, allowlisted open card; five open asks max. Returns untrusted "
-        "confirm/choice/text/form/plan/secret ask; 8 evidence lines, 8 option/4 ask pictures "
-        "(PNG/JPEG, 360 KiB, configured roots). Confirm action forces destructive. "
+        "Requires board:write, allowlisted open card, one-sentence prompt ≤120 characters "
+        "and detail ≤400. Returns untrusted ask. 5 open max, 8 evidence lines, 8 option/4 ask "
+        "pictures (PNG/JPEG, 360 KiB, configured roots). Confirm action forces destructive. "
         "Moves to Needs you. Keys only via kind=secret. Non-idempotent.",
         {
             "card": CARD_REF,
@@ -472,9 +499,9 @@ def register(registry):
                 **LOCAL_ID,
                 "description": "Secret asks only: an owner-allowlisted hand-over destination.",
             },
-            "prompt": string(300),
+            "prompt": ASK_PROMPT,
             "pictures": {**array(PICTURE), "maxItems": 4},
-            "detail": string(2000),
+            "detail": ASK_DETAIL,
             "options": {**array(OPTION), "minItems": 2, "maxItems": 8},
             "multiple": B,
             "allow_other": B,
@@ -557,10 +584,11 @@ def register(registry):
         "board_import_things",
         "Import Things board captures",
         "Things capture into Slate Ideas. Use when importing phone ideas now. "
-        "Requires board:write, tasks:write, configured project and Git/Things allowlists. "
-        "Returns up to 20 sanitized untrusted imported titles, completed/skipped counts and "
-        "error codes. Creates a missing project without an area; mappings precede completion. "
-        "Unset or unavailable Things is quiet; bounded reads may truncate.",
+        "Requires board:write, tasks:write, configured project, Git/Things allowlists and "
+        "titles ≤70 characters. "
+        "Returns up to 20 sanitized untrusted titles, completed/skipped counts and "
+        "errors. Creates a missing project without an area and maps cards before completion. "
+        "Unset or unavailable Things is quiet. Bounded reads may truncate.",
         {},
         {
             "imported": {
@@ -584,6 +612,7 @@ def register(registry):
                         {
                             "things_id": {"type": ["string", "null"], "maxLength": 1000},
                             "code": string(80),
+                            "message": string(200),
                         },
                         ("things_id", "code"),
                     )

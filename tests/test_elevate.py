@@ -458,6 +458,17 @@ async def test_default_card_duplicate_guard(root_api):
     assert sum(i["title"] == "Root commands on the Mac" for i in api[1]["issues"].values()) == 1
 
 
+@pytest.mark.parametrize("reason", ["x" * 121, "The checks are stuck. Restart them."])
+async def test_long_root_reason_remains_in_detail_and_signed_request(root_api, reason):
+    api, _ = root_api
+    result = await call(api, recipe="privacy", reason=reason)
+    ask = result["ask"]
+    assert ask["prompt"] == "Approve this root request?"
+    assert ask["detail"] == reason
+    signed = json.loads(base64.b64decode(ask["action"]["sign_payload"]))
+    assert signed["reason"] == reason
+
+
 @pytest.mark.parametrize(
     "name,args",
     [

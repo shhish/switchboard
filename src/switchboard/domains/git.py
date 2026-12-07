@@ -406,15 +406,6 @@ def register_land(registry):
         await git.pr_land(args)
 
         async def operation(job_id):
-            try:
-                return await git.land(args, pressure=host_pressure.sample)
-            except CapabilityError as exc:
-                return {
-                    "status": "blocked",
-                    "repo": args["repo"],
-                    "number": args["number"],
-                    "reason": exc.code,
-                    "steps": [],
-                }
+            return await git.land(args, pressure=host_pressure.sample)
 
         return core.jobs.submit("git_pr_land", client, operation)
