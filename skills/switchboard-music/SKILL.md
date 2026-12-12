@@ -30,10 +30,11 @@ distinct editions, performances or recordings. Check the album, duration,
 plays and preference flags before suggesting which copies to keep. Always show
 the owner the exact list proposed for removal and get their approval for that
 list. Call `music_tracks_remove` with the reviewed IDs, up to 200 per call.
-Use the resulting one-time Switchboard approval and retry with identical IDs
-and `approval_id` only after the owner approves it. Playlist deletion also
-requires one-time approval. To change only playlist membership, use
-`music_playlist_remove`.
+With Slate configured, one-time approval requests for track or playlist deletion
+appear under **Needs you** in the Server app. If the result includes `ask_id` and
+you have `board:read`, use `board_ask_wait`. Once approved, retry with identical
+IDs and `approval_id` before expiry. Use `music_playlist_remove` to change only
+playlist membership.
 
 ## Build a playlist from a description
 
@@ -44,6 +45,34 @@ parent folder. Pass the name, optional `parent_id` and ordered `track_ids` to
 200 distinct IDs. Adding can repeat existing entries. If creation reports
 `add_error`, keep the returned playlist ID, inspect `music_playlist_tracks`,
 and retry only the missing additions.
+
+## Merge playlists
+
+Resolve the distinct source and target IDs with `music_playlists` and choose a
+writable regular playlist as the target. Read every page of both playlists
+with `music_playlist_tracks`, including ID-only rows. Keep the distinct source
+IDs absent from the target in their original order. Call `music_playlist_add`
+in batches of up to 200 with the target as `playlist_id` and the source as
+`source_playlist_id`.
+This includes streamed songs saved only to the source playlist.
+
+Read the target again after writing and confirm every source ID is present.
+Keep the source if any tracks are unresolved. To finish merging a regular
+playlist, call `music_playlist_delete` for the source and retry with the exact
+same source ID and its `approval_id` after the owner approves. Smart playlists
+can supply tracks and stay in Music.
+
+## Build a live artist or genre playlist
+
+Use `music_smart_playlist_create` when membership should update automatically
+as the library changes. For an artist playlist, use a rule such as
+`{"field":"artist","operator":"contains","value":"The Comets"}`. For a genre
+playlist, use `{"field":"genre","operator":"is","value":"Jazz"}`.
+Supply a name and 1–10 rules. The default `match: all` requires every rule.
+Use `match: any` to match either of two genres or artists. Resolve an optional
+`parent_id` with `music_playlists`. The result gives you the smart playlist ID.
+After a timeout or folder move error, check `music_playlists` for the new
+playlist before retrying creation.
 
 ## Fix missing artwork
 

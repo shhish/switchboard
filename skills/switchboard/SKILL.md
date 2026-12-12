@@ -262,9 +262,11 @@ The owner-only tunnel migration and rollback are documented in `docs/DOT.md`.
 
 Read tier runs under scope. Write tier requires its scope and any resource
 allowlist. Approval tier returns `approval_required`, `approval_id`, `expires_at`
-and a summary. Tell the owner what needs approval and that it is waiting in the
-Server app under Needs you; never try to bypass it. Once approved, retry the same
-call with identical arguments plus `approval_id` before expiry.
+and a summary. With Slate configured, the request appears in the Server app
+under **Needs you → Approvals waiting**. When `ask_id` is returned and you have
+`board:read`, use `board_ask_wait` and check for a yes with `action.result: applied`.
+After the owner approves, retry the identical call with `approval_id` before
+expiry. A no, expiry or failed action means the grant is unavailable through that ask.
 The owner can also inspect `sb approvals` / `sb audit tail` and run `sb approve <id>`
 or `sb deny <id>`. A policy-trusted client's `approvals_confirm` is only for an
 actual human confirmation collected by its harness, and only its own grant.

@@ -2,6 +2,7 @@
 
 import json
 import os
+import plistlib
 import stat
 import subprocess
 from pathlib import Path
@@ -98,6 +99,7 @@ PLAYLIST = {
 FOLDER_ROW = {**PLAYLIST, "id": FOLDER, "name": "Mixes", "kind": "folder", "parent_id": None}
 PLAYER = {"state": "playing", "track": TRACK}
 OTHER = "ABCDEF0123456789"
+SMART_RULE = {"field": "artist", "operator": "contains", "value": "Peter Cat Recording Co."}
 
 
 @pytest.fixture
@@ -324,6 +326,169 @@ async def test_playlists_and_membership(core, music_helper):
     assert "private" not in json.dumps(result)
 
 
+async def test_playlist_add_can_copy_tracks_that_exist_only_in_the_source(core, music_helper):
+    state, calls, _ = music_helper
+    source_id = "000000000000000B"
+    playlist_tracks = {FOUR, OTHER}
+    library_tracks = {track["id"] for track in TRACKS}
+
+    def add_tracks(args):
+        if "source_playlist_id" in args:
+            assert args["source_playlist_id"] == source_id
+            available = playlist_tracks
+        else:
+            available = library_tracks
+        missing = [track_id for track_id in args["track_ids"] if track_id not in available]
+        return {"added": len(args["track_ids"]) - len(missing), "missing": missing}
+
+    state["music.playlist_add"] = add_tracks
+    args = {"playlist_id": LIST, "track_ids": [OTHER, ONE, FOUR]}
+    result = await core.call("codex", "music_playlist_add", args)
+    assert result["added"] == 2 and result["missing"] == [OTHER]
+
+    from_playlist = {**args, "source_playlist_id": source_id}
+    result = await core.call("codex", "music_playlist_add", from_playlist)
+    assert result["added"] == 2 and result["missing"] == [ONE]
+    assert calls == [
+        {"method": "music.playlist_add", "args": args},
+        {"method": "music.playlist_add", "args": from_playlist},
+    ]
+    audit = core.storage.db.execute(
+        "SELECT args_json FROM audit_log ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    source = json.loads(audit["args_json"])["source_playlist_id"]
+    assert source["len"] == 16 and source["sha256"]
+
+
+@pytest.mark.parametrize("code", ["not_found", "resource_denied"])
+async def test_playlist_add_reports_unavailable_source_without_fallback(core, music_helper, code):
+    state, calls, _ = music_helper
+    state["music.playlist_add"] = {"ok": False, "error": {"code": code}}
+    args = {"playlist_id": LIST, "track_ids": [ONE], "source_playlist_id": FOLDER}
+    result = await core.call("codex", "music_playlist_add", args)
+    assert result["error"]["code"] == f"music_{code}"
+    assert calls == [{"method": "music.playlist_add", "args": args}]
+
+
+def test_smart_playlist_criteria_bytes():
+    playlist = plistlib.loads(music.smart_playlist_xml("Live mix", "all", [SMART_RULE]))
+    criteria = playlist["Playlists"][0]["Smart Criteria"]
+    assert criteria == (
+        b"SLst\x00\x01\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00"
+        + bytes(120)
+        + b"\x00\x00\x00\x04\x01\x00\x00\x02"
+        + bytes(44)
+        + b"\x00\x00\x00\x2e"
+        + b"\x00P\x00e\x00t\x00e\x00r\x00 \x00C\x00a\x00t\x00 "
+        b"\x00R\x00e\x00c\x00o\x00r\x00d\x00i\x00n\x00g\x00 \x00C\x00o\x00."
+    )
+
+
+@pytest.mark.parametrize(("match", "flag"), [("all", 0), ("any", 1)])
+def test_smart_playlist_multiple_rules(match, flag):
+    second = {"field": "genre", "operator": "is_not", "value": "é🎵"}
+    single = plistlib.loads(music.smart_playlist_xml("Mix", "all", [SMART_RULE]))
+    playlist = plistlib.loads(music.smart_playlist_xml("Mix", match, [SMART_RULE, second]))
+    criteria = playlist["Playlists"][0]["Smart Criteria"]
+    assert criteria[8:16] == b"\x00\x00\x00\x02\x00\x00\x00" + bytes([flag])
+    assert criteria[136:] == (
+        single["Playlists"][0]["Smart Criteria"][136:]
+        + b"\x00\x00\x00\x08\x03\x00\x00\x01"
+        + bytes(44)
+        + b"\x00\x00\x00\x06\x00\xe9\xd8\x3c\xdf\xb5"
+    )
+
+
+@pytest.mark.parametrize("outcome", ["created", "helper_error", "wrong_kind"])
+async def test_smart_playlist_import_and_cleanup(core, music_helper, outcome):
+    state, calls, directory = music_helper
+    name = "Live & <Mix>"
+    args = {"name": name, "rules": [SMART_RULE]}
+    if outcome != "helper_error":
+        args.update(match="any", parent_id=FOLDER)
+    expected = {
+        **PLAYLIST,
+        "name": name,
+        "kind": "user" if outcome == "wrong_kind" else "smart",
+        "parent_id": args.get("parent_id"),
+    }
+    staged = []
+
+    def import_playlist(helper_args):
+        path = Path(helper_args["path"])
+        staged.append((path, stat.S_IMODE(path.stat().st_mode), plistlib.loads(path.read_bytes())))
+        if outcome == "helper_error":
+            return {"ok": False, "error": {"code": "resource_denied"}}
+        return {"playlist": expected}
+
+    state["music.playlist_import"] = import_playlist
+    result = await core.call("codex", "music_smart_playlist_create", args)
+    if outcome == "created":
+        assert result["status"] == "ok" and result["playlist"] == expected
+    else:
+        code = "music_resource_denied" if outcome == "helper_error" else "backend_invalid"
+        assert result["error"]["code"] == code
+    [(path, mode, document)] = staged
+    helper_args = {"path": str(path)}
+    if "parent_id" in args:
+        helper_args["parent_id"] = FOLDER
+    assert calls == [{"method": "music.playlist_import", "args": helper_args}]
+    assert path.parent == directory / "import" and path.suffix == ".xml"
+    assert mode == 0o600
+    assert document["Tracks"] == {}
+    assert document["Major Version"] == document["Minor Version"] == 1
+    [playlist] = document["Playlists"]
+    assert playlist["Name"] == name and playlist["Playlist Items"] == []
+    assert playlist["Smart Info"] == b"\x01\x01\x00\x01" + bytes(108)
+    assert playlist["Smart Criteria"][12:16] == bytes([0, 0, 0, "match" in args])
+    assert not list(path.parent.iterdir())
+    audit = core.storage.db.execute(
+        "SELECT * FROM audit_log ORDER BY rowid DESC LIMIT 1"
+    ).fetchone()
+    assert SMART_RULE["value"] not in json.dumps(dict(audit))
+
+
+async def test_smart_playlist_denied_without_write_scope(config, core, music_helper):
+    change_policy(config, lambda p: p["clients"]["codex"]["scopes"].remove("music:write"))
+    result = await core.call(
+        "codex", "music_smart_playlist_create", {"name": "Live mix", "rules": [SMART_RULE]}
+    )
+    assert result["error"]["code"] == "scope_denied"
+    assert not music_helper[1]
+    assert not list((music_helper[2] / "import").iterdir())
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"name": "a" * 201},
+        {"name": " "},
+        {"name": "bad\x01name"},
+        {"match": "either"},
+        {"parent_id": "not-a-folder-id"},
+        {"rules": []},
+        {"rules": [SMART_RULE] * 11},
+        {"rules": [None]},
+        {"rules": [{**SMART_RULE, "field": "year"}]},
+        {"rules": [{**SMART_RULE, "operator": "regex"}]},
+        {"rules": [{**SMART_RULE, "value": ""}]},
+        {"rules": [{**SMART_RULE, "value": "a" * 256}]},
+        {"rules": [{"field": "artist", "operator": "contains"}]},
+        {"rules": [{**SMART_RULE, "extra": True}]},
+        {"path": "/tmp/playlist.xml"},
+    ],
+)
+async def test_invalid_smart_playlist_requests(core, music_helper, changes):
+    result = await core.call(
+        "codex",
+        "music_smart_playlist_create",
+        {"name": "Live mix", "rules": [SMART_RULE], **changes},
+    )
+    assert result["error"]["code"] == "invalid_arguments"
+    assert not music_helper[1]
+    assert not list((music_helper[2] / "import").iterdir())
+
+
 async def test_updates_and_playback(core, music_helper):
     _, calls, _ = music_helper
     args = {"track_ids": [ONE, OTHER], "rating": 5, "loved": False, "disliked": True}
@@ -371,7 +536,7 @@ async def test_privacy_and_denial(core, music_helper):
     registry = {
         name: cap for name, cap in core.registry.capabilities.items() if name.startswith("music_")
     }
-    assert len(registry) == 15
+    assert len(registry) == 16
     for name, cap in registry.items():
         assert (await core.call("dot", name, {}))["error"]["code"] == "scope_denied"
         assert cap.memory is None and cap.memory_optout and cap.max_result_chars
@@ -393,6 +558,18 @@ async def test_privacy_and_denial(core, music_helper):
     ("tool", "args"),
     [
         ("music_playlist_add", {"playlist_id": LIST, "track_ids": [ONE, ONE]}),
+        (
+            "music_playlist_add",
+            {"playlist_id": LIST, "track_ids": [ONE, ONE], "source_playlist_id": FOUR},
+        ),
+        (
+            "music_playlist_add",
+            {"playlist_id": LIST, "track_ids": [ONE], "source_playlist_id": "bad"},
+        ),
+        (
+            "music_playlist_remove",
+            {"playlist_id": LIST, "track_ids": [ONE], "source_playlist_id": FOUR},
+        ),
         ("music_tracks_remove", {"track_ids": [ONE, ONE]}),
         ("music_tracks_update", {"track_ids": [ONE]}),
         ("music_tracks_update", {"track_ids": [ONE], "rating": True}),

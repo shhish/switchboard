@@ -3,12 +3,13 @@
 import asyncio
 import hashlib
 import json
+import logging
 import time
 from datetime import UTC, datetime
 
 from .agents import Agents
 from .alerts import AlertDelivery
-from .approvals import Approvals
+from .approvals import Approvals, SlateApprovalNotifier
 from .audit import Audit
 from .backends import Backends, OrbApprovalNotifier
 from .disk_health import DiskHealth
@@ -27,6 +28,8 @@ from .services import Services
 from .storage import Storage
 from .upstreams.orb import EVENT_METHODS, EVENT_NAMES, READ_TOOLS, TOOLS, WRITE_TOOLS, OrbUpstream
 from .watches import Watches
+
+log = logging.getLogger(__name__)
 
 
 class Core:
@@ -129,6 +132,12 @@ class Core:
                 self.board.prune_ask_media(datetime.now(UTC))
             except Exception:
                 pass  # Media retention must not interrupt serving.
+            if self.config.backends["gitea"]["enabled"]:
+                try:
+                    async with asyncio.timeout(30):
+                        await self.board.prune_capability_asks()
+                except Exception:
+                    log.warning("Could not retire stale capability approval asks")
             await asyncio.sleep(600)
 
     async def close(self):
@@ -294,14 +303,7 @@ class Core:
                     result = self.approvals.request(client, name, args, detail=detail)
                     approval_id = result["approval_id"]
                     decision = "approval_required"
-                    if self.notifier:
-                        try:
-                            async with asyncio.timeout(min(5, cap.timeout_s)):
-                                await self.notifier.notify(result)
-                        except Exception:
-                            result["notification_status"] = (
-                                "failed; use the Server app, sb approve or sb deny"
-                            )
+                    await self.notify_approval(result, min(5, cap.timeout_s))
                     result = result_envelope(result)
                     return result
                 self.approvals.consume(approval_id, client, name, args)
@@ -396,21 +398,47 @@ class Core:
             "local_git": "local_git",
         }.get(cap.service, "switchboard")
 
-    def resolve(self, client, approval_id, approve, ctx=None):
+    async def notify_approval(self, result, deadline_s):
+        async def deliver(notifier):
+            try:
+                async with asyncio.timeout(deadline_s):
+                    return await notifier.notify(dict(result)), False
+            except Exception:
+                log.warning("Approval notification failed (%s)", type(notifier).__name__)
+                return None, True
+
+        orb = self.notifier
+        slate = SlateApprovalNotifier(self) if self.config.backends["gitea"]["enabled"] else None
+        deliveries = await asyncio.gather(*(deliver(n) for n in (orb, slate) if n is not None))
+        for ask_id, failed in deliveries:
+            if ask_id:
+                result["ask_id"] = ask_id
+            if failed:
+                result["notification_status"] = "failed; use the Server app, sb approve or sb deny"
+
+    def resolve(self, client, approval_id, approve, ctx=None, *, slate_binding=None):
         started = time.monotonic()
         result = None
         try:
             self.policy.client(client)
-            if client != "owner":
+            if slate_binding is not None:
+                self.policy.require_scope(client, "board:answer")
+            elif client != "owner":
                 raise CapabilityError("owner_required", "Owner identity required")
-            result = self.approvals.resolve(approval_id, actor=client, approve=approve)
+            result = self.approvals.resolve(
+                approval_id,
+                actor=client,
+                approve=approve,
+                owner_surface_answer=slate_binding is not None,
+                expected=slate_binding,
+            )
             return result
         except CapabilityError as exc:
             result = exc.result()
             return result
         finally:
             self.audit.append(
-                client=client,
+                client="owner (Server app)" if slate_binding is not None else client,
                 capability="approvals_approve" if approve else "approvals_deny",
                 args={"approval_id": approval_id},
                 tier="approval",

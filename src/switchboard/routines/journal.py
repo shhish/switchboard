@@ -280,8 +280,9 @@ class HomeJournal:
         attribution = event.get("_write_attribution")
         if attribution == "manual":
             return "outside", None
-        via = event.get("via")
-        cause = event.get("cause")
+        inferred = attribution == "inferred"
+        via = None if inferred else event.get("via")
+        cause = event.get("_inferred_write_cause") if inferred else event.get("cause")
         if cause == REPLAY_ACTOR:
             return REPLAY_ACTOR, None
         if via in (None, "homerelay"):
@@ -368,7 +369,8 @@ class HomeJournal:
             actor, run = self.actor(event)
             routine = actor.removeprefix("routine:") if run else None
             scene = event.get("origin") == "scene"
-            if scene and run:
+            inferred = event.get("_write_attribution") == "inferred"
+            if scene and run and not inferred:
                 self.write(run, routine, aid, characteristic, value, at)
             saved = self.db.execute(
                 "SELECT value FROM journal_device_values WHERE stream=? AND characteristic=?",
@@ -379,7 +381,7 @@ class HomeJournal:
                 previous = journal_text(previous)
             if same(previous, value):
                 # The initial HomeRelay snapshot can already contain this observed change.
-                if saved or not event.get("via"):
+                if saved or not (inferred or event.get("via")):
                     return
                 previous = None
             self.db.execute(
@@ -401,9 +403,10 @@ class HomeJournal:
                 actor=actor,
                 run=run,
                 origin=event.get("origin"),
+                **({"attribution": "inferred"} if inferred else {}),
                 **{"from": previous, "to": value},
             )
-            if run and not scene:
+            if run and not (scene or inferred):
                 self.write(run, routine, aid, characteristic, value, at, observed=True)
             elif manual(actor) and room:
                 self.override(entry, device, char, room, value, at)

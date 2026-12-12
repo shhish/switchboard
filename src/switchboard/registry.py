@@ -119,6 +119,7 @@ class Capability:
         if approval:
             for key in ("approval_id", "expires_at", "summary", "notification_status"):
                 properties.setdefault(key, {"type": "string"})
+            properties.setdefault("ask_id", {"type": "string", "pattern": r"^ask_[0-9a-f]{16}$"})
             variants.append(
                 {
                     "properties": {

@@ -20,6 +20,8 @@ async def test_approval_required_exact_args_expiry_single_use(core, fake_approva
     core.registry.add(fake_approval)
     requested = await core.call("dot", "test.perform", {"value": "same"})
     assert requested["status"] == "approval_required"
+    assert "ask_id" not in requested and "notification_status" not in requested
+    assert core.storage.db.execute("SELECT COUNT(*) FROM board_asks").fetchone()[0] == 0
     approval_id = requested["approval_id"]
     assert requested["expires_at"]
     assert core.resolve("owner", approval_id, True)["status"] == "approved"

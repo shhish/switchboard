@@ -795,7 +795,11 @@ class SceneEngine:
             if self.transition and aid in self.transition.fading_devices:
                 self.transition.skipped_devices.add(aid)
         if origin == "scene":
-            if not internal and not self.external_run(event, cid, aid, at, seq):
+            if (
+                not internal
+                and event.get("_write_attribution") != "inferred"
+                and not self.external_run(event, cid, aid, at, seq)
+            ):
                 self.end_rooms({room})
                 if outside_change and self.is_light(device) and not off:
                     self.manual_until[aid] = at + MANUAL_S

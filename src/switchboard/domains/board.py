@@ -1,5 +1,6 @@
 """The shared Slate board: discovery, cards and allowlisted writes."""
 
+from ..approvals import APPROVAL_ID_PATTERN
 from ..schema import obj, string
 from .common import array
 
@@ -143,7 +144,11 @@ ACTION["description"] = (
 )
 ACTION_RESULT = obj(
     {
-        "type": {"type": "string", "enum": [*ACTION_TYPE["enum"], "approve_signin"]},
+        "type": {
+            "type": "string",
+            "enum": [*ACTION_TYPE["enum"], "approve_signin", "approve_capability"],
+        },
+        "approval_id": {**string(36), "pattern": APPROVAL_ID_PATTERN},
         "summary": string(400000),
         "routine": string(64),
         "hash": {**string(64), "pattern": "^[0-9a-f]{64}$"},
@@ -455,7 +460,7 @@ def register(registry):
         "Slate card detail and discussion. Use when reading shared work before acting. "
         "Requires board:read and attached repo#number "
         "(owner/repo#number or general #number accepted). "
-        "Returns untrusted summary, steps, links, latest 10 asks, body up to 6000 characters and "
+        "Returns untrusted summary, steps, links, up to 10 asks (open approvals first), body and "
         "latest 30 comments with headlines and bodies up to 1500 characters. "
         "Absent membership is not_found.",
         {"card": CARD_REF},
@@ -623,7 +628,8 @@ def register(registry):
         "board_ask_withdraw",
         "Withdraw a Slate ask",
         "Slate ask withdrawal. Use when a question no longer matters. Requires board:write, "
-        "allowlisted repo and an open ask created by this client. Returns sanitized untrusted "
+        "allowlisted repo and an open ask created by this client. Capability approval asks close "
+        "on resolution or expiry. Returns sanitized untrusted "
         "summary and withdrawn ask; comments and restores the prior column only after the "
         "last open ask, while the card remains open in Needs you. Non-idempotent.",
         {"ask_id": ASK_ID},
@@ -634,11 +640,11 @@ def register(registry):
     declare(
         "board_answer",
         "Answer a Slate ask",
-        "Slate structured answers. Use when the owner's surface answers an ask. Requires "
-        "board:answer, allowlisted repo and another client's open ask (own add-key asks need "
-        "elevate:pair). Returns untrusted summary, ask and action result. Yes applies "
-        "scope, media-root, secret and routine actions. Root needs a phone signature. "
-        "Stores secret answers privately. Restores column. Non-idempotent.",
+        "Slate answers. Use when the owner answers an ask. Requires board:answer, allowlisted "
+        "repo and another client's open ask (own add-key needs elevate:pair). Returns untrusted "
+        "ask and action result. Yes applies scope, media-root, secret or routine actions. "
+        "Yes/no resolves capability approvals. Root needs a signature. Stores secrets privately. "
+        "Restores column. Non-idempotent.",
         {"ask_id": ASK_ID, "answer": ANSWER},
         {**SUMMARY, "ask": ASK},
         required=("ask_id", "answer"),

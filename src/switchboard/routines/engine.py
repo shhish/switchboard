@@ -14,6 +14,7 @@ import logging
 import time
 from collections import defaultdict, deque
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
 from hashlib import sha256
@@ -56,6 +57,7 @@ TICK_S = 5
 STALE_EVENT_S = 600
 STALE_BUTTON_MS = 30_000
 COLOUR_ECHO_MS = 5_000
+OWN_WRITE_MS = 60_000
 COLOUR_SIDE_EFFECTS = {
     "colorTemperature": {"hue", "saturation"},
     "hue": {"colorTemperature"},
@@ -80,6 +82,16 @@ RESUMABLE = {
     "repeat",
     "stop",
 }
+
+
+@dataclass(eq=False)
+class EchoWrite:
+    characteristic_id: str
+    kind: str
+    value: object
+    cause: str
+    at: int
+    consumed: bool = False
 
 
 class Stop(Exception):
@@ -174,6 +186,7 @@ class RoutineEngine:
         self.cancel_reasons = {}
         self.writes = defaultdict(deque)
         self.echo_writes = {}
+        self.inflight_echo_writes = defaultdict(list)
         self.dynamic_locks = defaultdict(asyncio.Lock)
         self.cleaning = {}
         self.cleanup_writes = {}
@@ -492,40 +505,86 @@ class RoutineEngine:
             event["_presence_returned"] = True
         event["_dog_motion"] = was_dog or self.house.occupancies.suppress_motion(cid)
 
-    def remember_echo_write(self, aid, char, value, cause):
-        if char["id"] in self.index.chars:
-            if finite(value) or isinstance(value, bool):
-                value = level(value, char)
-            self.echo_writes.setdefault(aid, deque(maxlen=WRITES_PER_MINUTE)).append(
-                (char["id"], char["type"], value, cause, int(self.clock() * 1000))
-            )
+    @contextlib.contextmanager
+    def track_echo_write(self, aid, char, value, cause):
+        if finite(value) or isinstance(value, bool):
+            value = level(value, char)
+        entry = EchoWrite(char["id"], char["type"], value, cause, int(self.clock() * 1000))
+        key = (aid, char["id"], cause)
+        inflight = self.inflight_echo_writes[key]
+        inflight.append(entry)
+        try:
+            yield entry
+        finally:
+            inflight.remove(entry)
+            if not inflight:
+                del self.inflight_echo_writes[key]
+
+    def remember_echo_write(self, aid, entry):
+        entry.at = int(self.clock() * 1000)
+        self.echo_writes.setdefault(aid, deque(maxlen=WRITES_PER_MINUTE)).append(entry)
 
     def write_attribution(self, event, ts):
+        event.pop("_inferred_write_cause", None)
         cid = event.get("characteristicId")
         char = self.index.chars.get(cid)
         if not char or event.get("type") != "characteristic":
             return None
-        writes = self.echo_writes.get(char["accessory_id"], ())
+        aid = char["accessory_id"]
+        if event.get("accessoryId", aid) != aid:
+            return None
+        writes = self.echo_writes.get(aid, ())
         via = event.get("via")
         cause = event.get("cause")
+        origin = event.get("origin")
+        value = event.get("value")
+        direct = [
+            entry
+            for entry in writes
+            if entry.characteristic_id == cid and 0 <= ts - entry.at <= OWN_WRITE_MS
+        ]
+        unattributed = via in (None, "outside", "homerelay") and not (cause or event.get("by"))
+        if value is not None:
+            match = next(
+                (entry for entry in direct if not entry.consumed and entry.value == value), None
+            )
+            # The first observation settles the pending targets for this characteristic,
+            # even when attributed elsewhere or when the value differs from the target.
+            for entry in direct:
+                entry.consumed = True
+            if isinstance(cause, str):
+                for entry in self.inflight_echo_writes.get((aid, cid, cause), ()):
+                    if entry.value != value or entry.at > ts or entry.consumed:
+                        continue
+                    entry.consumed = True
+                    break
+            if unattributed and direct and origin in (None, "notification", "poll", "scene"):
+                if match:
+                    event["_inferred_write_cause"] = match.cause
+                    return "inferred"
+                return "manual"
         if via == "homerelay":
-            attributed = [entry for entry in writes if cause and cause == entry[3]]
+            attributed = [entry for entry in writes if cause and cause == entry.cause]
             if not attributed and event.get("by") not in CONTROL_CLIENTS:
                 return None
             candidates = attributed or [
-                entry for entry in writes if 0 <= ts - entry[4] <= COLOUR_ECHO_MS
+                entry for entry in writes if 0 <= ts - entry.at <= COLOUR_ECHO_MS
             ]
-            targets = [entry[2] for entry in candidates if entry[0] == cid and entry[4] <= ts]
-            if targets and event.get("origin") in ("notification", "poll"):
-                return "echo" if any(same(event.get("value"), v) for v in targets) else "manual"
+            targets = [
+                entry.value
+                for entry in candidates
+                if entry.characteristic_id == cid and entry.at <= ts
+            ]
+            if targets and origin in ("notification", "poll"):
+                return "echo" if any(same(value, target) for target in targets) else "manual"
             return "echo"
-        if via not in (None, "outside") or event.get("origin") not in ("notification", "poll"):
+        if via not in (None, "outside") or origin not in ("notification", "poll"):
             return None
-        recent = [(key, kind) for key, kind, _, _, at in writes if 0 <= ts - at <= COLOUR_ECHO_MS]
-        if any(key == cid for key, _ in recent):
+        recent = [entry for entry in writes if 0 <= ts - entry.at <= COLOUR_ECHO_MS]
+        if any(entry.characteristic_id == cid for entry in recent):
             return None
         sources = COLOUR_SIDE_EFFECTS.get(char["type"], ())
-        return "echo" if any(kind in sources for _, kind in recent) else None
+        return "echo" if any(entry.kind in sources for entry in recent) else None
 
     async def history_summary(self, characteristic_id, window_s):
         return await self.core.backends.get(

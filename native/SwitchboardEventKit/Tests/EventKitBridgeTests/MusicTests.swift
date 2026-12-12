@@ -45,10 +45,12 @@ private final class FakeMusic: MusicScriptRunner {
   var calls: [(String, [NSAppleEventDescriptor])] = []
   var responses: [String: NSAppleEventDescriptor] = [:]
   var error: BridgeError?
+  var onRun: ((String, [NSAppleEventDescriptor]) throws -> Void)?
   func run(_ handler: String, parameters: [NSAppleEventDescriptor]) throws
     -> NSAppleEventDescriptor
   {
     calls.append((handler, parameters))
+    try onRun?(handler, parameters)
     if let error { throw error }
     guard let response = responses[handler] else { throw BridgeError("backend_error") }
     return response
@@ -143,6 +145,36 @@ private func trackColumns() -> NSAppleEventDescriptor {
   #expect(throws: BridgeError.self) { try MusicDescriptors.call("doShellScript", parameters: []) }
 }
 
+@Test @MainActor func musicPlaylistAddPassesAnOptionalSource() throws {
+  let fake = FakeMusic()
+  let s = NSAppleEventDescriptor.init(string:)
+  fake.responses["addTracks"] = record([
+    ("added", NSAppleEventDescriptor(int32: 1)), ("missing", list([s(idA)])),
+  ])
+  fake.responses["removeTracks"] = record([
+    ("removed", NSAppleEventDescriptor(int32: 2)), ("missing", list([])),
+  ])
+  let backend = MusicBackend(runner: fake, artworkRoot: FileManager.default.temporaryDirectory)
+  let args: [String: JSONValue] = [
+    "playlist_id": .string(listID), "track_ids": .array([.string(idB), .string(idA)]),
+  ]
+  let fromPlaylist = args.merging(["source_playlist_id": .string(idB)]) { _, new in new }
+  let added = try backend.dispatch(musicRequest("music.playlist_add", fromPlaylist))
+  #expect(added["added"] == .number(1) && added["missing"] == .array([.string(idA)]))
+  #expect(try backend.dispatch(musicRequest("music.playlist_add", args)) == added)
+  let removed = try backend.dispatch(musicRequest("music.playlist_remove", args))
+  #expect(removed["removed"] == .number(2))
+  for (call, source) in zip(fake.calls, [idB, "", nil] as [String?]) {
+    let (handler, params) = call
+    #expect(handler == (source == nil ? "removeTracks" : "addTracks"))
+    #expect(params.count == (source == nil ? 2 : 3))
+    #expect(params[0].stringValue == listID && params[1].numberOfItems == 2)
+    #expect(params[1].atIndex(1)?.stringValue == idB && params[1].atIndex(2)?.stringValue == idA)
+    if let source { #expect(params[2].stringValue == source) }
+  }
+  #expect(fake.calls.count == 3)
+}
+
 @Test @MainActor func musicArtworkImportStaysInsideImportDirectory() throws {
   let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   defer { try? FileManager.default.removeItem(at: root) }
@@ -182,6 +214,108 @@ private func trackColumns() -> NSAppleEventDescriptor {
   #expect(fake.calls.count == 1)
 }
 
+@Test @MainActor func musicPlaylistImportAcceptsOnlyTracklessSmartPlaylists() throws {
+  let fm = FileManager.default
+  let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let importDir = root.appendingPathComponent("import")
+  try fm.createDirectory(at: importDir, withIntermediateDirectories: true)
+  defer { try? fm.removeItem(at: root) }
+  let name = "Live & <Mix>"
+  let playlist: [String: Any] = [
+    "Name": name, "Smart Criteria": Data([1]), "Smart Info": Data([2]),
+  ]
+  let document: [String: Any] = [
+    "Tracks": [String: Any](), "Playlists": [playlist],
+  ]
+  func write(_ document: [String: Any], to url: URL) throws {
+    try PropertyListSerialization.data(fromPropertyList: document, format: .xml, options: 0)
+      .write(to: url)
+  }
+  let fake = FakeMusic()
+  let s = NSAppleEventDescriptor.init(string:)
+  fake.responses["importPlaylist"] = record([
+    ("playlist", record([
+      ("id", s(listID)), ("name", s(name)), ("kind", s("smart")), ("parent_id", s(idA)),
+    ]))
+  ])
+  let backend = MusicBackend(runner: fake, artworkRoot: root)
+  func importFile(_ url: URL) throws -> [String: JSONValue] {
+    try backend.dispatch(
+      musicRequest("music.playlist_import", ["path": .string(url.path), "parent_id": .string(idA)]))
+  }
+  let good = importDir.appendingPathComponent("good.xml")
+  try write(document, to: good)
+  var staged: URL?
+  fake.onRun = { handler, args in
+    #expect(handler == "importPlaylist")
+    #expect(args.count == 3 && args[1].stringValue == name && args[2].stringValue == idA)
+    let path = try #require(args.first?.stringValue)
+    let url = URL(fileURLWithPath: path)
+    staged = url
+    #expect(url != good)
+    let data = try Data(contentsOf: url)
+    let doc = try #require(
+      PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+    #expect((doc["Tracks"] as? [String: Any])?.isEmpty == true)
+    let lists = try #require(doc["Playlists"] as? [[String: Any]])
+    #expect(lists.count == 1 && lists[0]["Name"] as? String == name)
+    #expect(lists[0]["Smart Criteria"] as? Data == Data([1]))
+    #expect(lists[0]["Smart Info"] as? Data == Data([2]))
+    #expect((lists[0]["Playlist Items"] as? [Any])?.isEmpty == true)
+  }
+  let result = try importFile(good)
+  guard case .object(let row) = result["playlist"] else {
+    Issue.record("Missing playlist")
+    return
+  }
+  #expect(row["kind"] == .string("smart") && row["parent_id"] == .string(idA))
+  let stagedFile = try #require(staged)
+  #expect(!fm.fileExists(atPath: stagedFile.deletingLastPathComponent().path))
+  fake.error = BridgeError("not_found")
+  #expect(throws: BridgeError.self) { try importFile(good) }
+  let failedFile = try #require(staged)
+  #expect(failedFile != stagedFile && !fm.fileExists(atPath: failedFile.deletingLastPathComponent().path))
+  let outside = root.appendingPathComponent("outside.xml")
+  try write(document, to: outside)
+  let link = importDir.appendingPathComponent("link.xml")
+  try fm.createSymbolicLink(at: link, withDestinationURL: good)
+  let wrongExtension = importDir.appendingPathComponent("wrong.plist")
+  try write(document, to: wrongExtension)
+  let large = importDir.appendingPathComponent("large.xml")
+  try Data(repeating: 0, count: 64 * 1024 + 1).write(to: large)
+  let binary = importDir.appendingPathComponent("binary.xml")
+  try PropertyListSerialization.data(fromPropertyList: document, format: .binary, options: 0)
+    .write(to: binary)
+  let bad = importDir.appendingPathComponent("bad.xml")
+  var missingCriteria = playlist
+  missingCriteria.removeValue(forKey: "Smart Criteria")
+  var hasItems = playlist
+  hasItems["Playlist Items"] = [["Track ID": 1]]
+  var wrongItemsType = playlist
+  wrongItemsType["Playlist Items"] = [String: Any]()
+  func expectDenied(_ url: URL) {
+    do {
+      _ = try importFile(url)
+      Issue.record("Expected resource_denied")
+    } catch {
+      #expect((error as? BridgeError)?.code == "resource_denied")
+    }
+  }
+  for url in [outside, link, wrongExtension, large, binary] { expectDenied(url) }
+  for invalid: [String: Any] in [
+    ["Tracks": ["1": ["Location": "file:///example.mp3"]], "Playlists": [playlist]],
+    ["Playlists": [playlist]],
+    ["Tracks": [String: Any](), "Playlists": [playlist, playlist]],
+    ["Tracks": [String: Any](), "Playlists": [missingCriteria]],
+    ["Tracks": [String: Any](), "Playlists": [hasItems]],
+    ["Tracks": [String: Any](), "Playlists": [wrongItemsType]],
+  ] {
+    try write(invalid, to: bad)
+    expectDenied(bad)
+  }
+  #expect(fake.calls.count == 2)
+}
+
 @Test func musicValidationAndDeadlines() throws {
   for (method, args): (String, [String: JSONValue]) in [
     ("music.delete_everything", [:]), ("music.status", ["ask": .bool(true)]),
@@ -191,7 +325,20 @@ private func trackColumns() -> NSAppleEventDescriptor {
     ("music.playlist_create", ["name": .string(" ")]),
     ("music.playlist_create", ["name": .string("a\nb")]),
     ("music.playlist_create", ["name": .string(String(repeating: "a", count: 201))]),
+    ("music.playlist_import", [:]),
+    ("music.playlist_import", ["path": .string("rel.xml")]),
+    ("music.playlist_import", ["path": .string("/x.xml"), "parent_id": .string("bad")]),
+    ("music.playlist_import", ["path": .string("/x.xml"), "name": .string("Extra")]),
     ("music.playlist_add", ["playlist_id": .string(listID), "track_ids": .array([])]),
+    ("music.playlist_add",
+     ["playlist_id": .string(listID), "track_ids": .array([.string(idA)]),
+      "source_playlist_id": .string(idB.lowercased())]),
+    ("music.playlist_add",
+     ["playlist_id": .string(listID), "track_ids": .array([.string(idA)]),
+      "source_playlist_id": .null]),
+    ("music.playlist_remove",
+     ["playlist_id": .string(listID), "track_ids": .array([.string(idA)]),
+      "source_playlist_id": .string(idB)]),
     ("music.playlist_add",
      ["playlist_id": .string(listID), "track_ids": .array([.string(idA), .string(idA)])]),
     ("music.playlist_add",
@@ -210,6 +357,8 @@ private func trackColumns() -> NSAppleEventDescriptor {
   }
   #expect(MusicLimits.deadline(.musicArtworkMissing) == 180)
   #expect(MusicLimits.deadline(.musicStatus) == 10)
+  #expect(ExecutionDeadline.seconds(for: try musicRequest(
+    "music.playlist_import", ["path": .string("/playlist.xml")])) == 60)
   #expect(ExecutionDeadline.seconds(for: try musicRequest("music.playlist_add", [
     "playlist_id": .string(listID), "track_ids": .array([.string(idA)]),
   ])) == 120)

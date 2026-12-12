@@ -57,8 +57,10 @@ or `{path}` with an absolute library file path. Supply exactly one. `compress_un
 means per-title compression is turned off; report that to the owner rather than
 bypassing Switchboard.
 
-Compression requires approval. Tell the owner the exact title/path and action,
-obtain the expiring bound grant, then retry identical arguments with `approval_id`.
+Compression requires approval. Tell the owner the exact title/path and action.
+With Slate configured, the owner can answer under **Needs you** in the Server
+app. If offered an `ask_id` and you have `board:read`, use `board_ask_wait`.
+After approval, retry identical arguments with `approval_id` before expiry.
 An Orb card answer alone grants nothing. `requested` is an admission receipt,
 not proof of eligibility or encoding. `not_found` means no title was resolved.
 Only `installed` means the file was replaced. A request can stay `requested` for a

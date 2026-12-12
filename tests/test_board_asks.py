@@ -5,6 +5,7 @@ import asyncio
 import base64
 import json
 import stat
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -19,6 +20,7 @@ from switchboard.config import Config, validate_board
 from switchboard.domains.board import ASK_MEDIA_MAX_BYTES
 from switchboard.policy import Policy
 from switchboard.protocol import Protocol
+from switchboard.schema import obj, string
 
 from .conftest import change_policy
 from .test_board import (  # noqa: F401
@@ -80,6 +82,161 @@ async def owner(api, ask_id, answer):
         result, api[0].registry.capabilities["board_answer"].advertised_output_schema()
     )
     return result
+
+
+@pytest.fixture
+def capability_asks(asks, fake_approval):
+    asks[0].registry.add(
+        replace(
+            fake_approval,
+            title="Delete Apple Music playlist",
+            input_schema=obj({"value": string(), "title": string()}, ("value",)),
+            approval_detail=lambda core, args: [{"label": "Playlist ID", "value": "pcrc"}],
+        )
+    )
+    return asks
+
+
+async def test_capability_approval_reaches_needs_you_and_executes_once(capability_asks):
+    core, state, _ = capability_asks
+    core.notifier = Mock(notify=AsyncMock())
+    core.notifier.notify.return_value = None
+    args = {"value": "private-raw-argument", "title": "PRIVATE agent-authored preview"}
+    first, second = await asyncio.gather(
+        core.call("codex", "test_perform", args),
+        core.call("codex", "test_perform", {"value": "other"}),
+    )
+    assert first["outcome"] == "needs_approval"
+    assert core.notifier.notify.await_count == 2
+    assert len(state["issues"]) == 2  # One standing card for both concurrent requests.
+    listed = await call(capability_asks, "list", column="Needs you")
+    card = grouped(listed)["Needs you"]["cards"][0]
+    assert card["title"] == "Approvals waiting" and card["repo"] == "workspace"
+    ask = next(ask for ask in card["open_asks"] if ask["id"] == first["ask_id"])
+    assert ask["kind"] == "confirm" and ask["destructive"]
+    assert ask["prompt"] == "Allow codex to delete Apple Music playlist (pcrc)?"
+    assert ask["action"] == {
+        "type": "approve_capability",
+        "approval_id": first["approval_id"],
+        "summary": (
+            "codex requests Delete Apple Music playlist · Playlist ID: pcrc · "
+            f"Expires {first['expires_at']}"
+        ),
+    }
+    assert "PRIVATE" not in json.dumps(listed) + json.dumps(state["comments"])
+    assert args["value"] not in json.dumps(listed) + json.dumps(state["comments"])
+    answer = {"ask_id": ask["id"], "answer": {"choice": ["yes"]}}
+    assert (await core.call("codex", "board_answer", answer))["error"]["code"] == "scope_denied"
+    change_policy(core.config, lambda p: p["clients"]["codex"]["scopes"].append("board:answer"))
+    assert (await core.call("codex", "board_answer", answer))["error"]["code"] == "resource_denied"
+    assert (await call(capability_asks, "ask_withdraw", ask_id=ask["id"]))["error"][
+        "code"
+    ] == "resource_denied"
+    result = await owner(capability_asks, ask["id"], answer["answer"])
+    assert result["ask"]["action"]["result"] == "applied"
+    assert result["ask"]["action"]["message"] == "Approved. The agent can now run it"
+    assert core.approvals.get(second["approval_id"])["status"] == "pending"
+    audit = core.audit.tail(20)
+    assert any(
+        row["client"] == "owner (Server app)"
+        and row["capability"] == "approvals_approve"
+        and row["approval_id"] == first["approval_id"]
+        for row in audit
+    )
+    assert (await owner(capability_asks, ask["id"], answer["answer"]))["error"][
+        "code"
+    ] == "invalid_arguments"
+    wait = await call(capability_asks, "ask_wait", ask_id=ask["id"], timeout_s=0)
+    assert not wait["timed_out"] and wait["ask"]["action"]["result"] == "applied"
+    retry = {**args, "approval_id": first["approval_id"]}
+    changed = await core.call("codex", "test_perform", {**retry, "value": "changed"})
+    assert changed["error"]["code"] == "approval_mismatch"
+    assert (await core.call("dot", "test_perform", retry))["error"]["code"] == "approval_mismatch"
+    assert (await core.call("codex", "test_perform", retry))["status"] == "executed"
+    assert (await core.call("codex", "test_perform", retry))["error"]["code"] == "approval_invalid"
+    denied = await owner(capability_asks, second["ask_id"], {"choice": ["no"]})
+    assert denied["ask"]["action"]["message"] == "Approval denied"
+    assert core.approvals.get(second["approval_id"])["status"] == "denied"
+    assert denied["column"] == "Up next"
+
+
+@pytest.mark.parametrize("state", ["expired", "changed", "changed_on_resolve", "used"])
+async def test_stale_capability_tap_fails_closed(capability_asks, state, monkeypatch):
+    core = capability_asks[0]
+    requested = await core.call("codex", "test_perform", {"value": "before"})
+    approval_id = requested["approval_id"]
+    ask_id = requested["ask_id"]
+
+    def change_hash():
+        with core.storage.db:
+            core.storage.db.execute(
+                "UPDATE approvals SET args_hash=? WHERE id=?", ("0" * 64, approval_id)
+            )
+
+    if state == "expired":
+        row = core.approvals.get(approval_id)
+        core.approvals.now = lambda: row["expires_at"]
+    elif state == "changed":
+        change_hash()
+    elif state == "changed_on_resolve":
+        resolve = core.resolve
+
+        def resolve_after_change(*args, **kwargs):
+            change_hash()
+            return resolve(*args, **kwargs)
+
+        monkeypatch.setattr(core, "resolve", resolve_after_change)
+    else:
+        core.resolve("owner", approval_id, True)
+        await core.call("codex", "test_perform", {"value": "before", "approval_id": approval_id})
+    result = await owner(capability_asks, ask_id, {"choice": ["yes"]})
+    assert result["ask"]["action"]["result"] == "failed"
+    assert state.removesuffix("_on_resolve") in result["ask"]["action"]["message"]
+    assert core.approvals.get(approval_id)["status"] == ("used" if state == "used" else "pending")
+
+
+async def test_prune_stale_capability_asks_and_reuse_card(capability_asks):
+    core, state, _ = capability_asks
+    requested = [await core.call("codex", "test_perform", {"value": "value"}) for _ in range(6)]
+    assert all(r.get("ask_id") for r in requested)
+    card = await call(capability_asks, "card", card="workspace#2")
+    assert len(card["asks"]) == 6
+    expires = core.approvals.get(requested[-1]["approval_id"])["expires_at"]
+    core.approvals.now = lambda: expires
+    await core.board.prune_capability_asks()
+    wait = await call(capability_asks, "ask_wait", ask_id=requested[0]["ask_id"], timeout_s=0)
+    assert wait["ask"]["state"] == "withdrawn"
+    assert "expired" in wait["ask"]["action"]["message"]
+    assert not wait["timed_out"]
+    assert state["members"][1002] == "Up next"
+    again = await core.call("codex", "test_perform", {"value": "again"})
+    assert core.board.ask_row(again["ask_id"])["card"] == "workspace#2"
+
+
+async def test_slate_failure_preserves_pending_approval_and_orb(capability_asks, caplog):
+    core, state, _ = capability_asks
+    state["overrides"]["/repos/example/workspace/issues"] = 500
+    core.notifier = Mock(notify=AsyncMock(return_value=None))
+    result = await core.call("codex", "test_perform", {"value": "value"})
+    core.notifier.notify.assert_awaited_once()
+    assert result["outcome"] == "needs_approval"
+    assert "ask_id" not in result and "failed" in result["notification_status"]
+    assert core.approvals.get(result["approval_id"])["status"] == "pending"
+    assert "SlateApprovalNotifier" in caplog.text and "private backend text" not in caplog.text
+
+
+async def test_agent_cannot_create_capability_ask(capability_asks):
+    core = capability_asks[0]
+    caps = core.registry.capabilities
+    caps["test_perform"] = replace(caps["test_perform"], approval_detail=None)
+    requested = await core.call("codex", "test_perform", {"value": "value", "title": "fake title"})
+    ask = core.board.ask_object(core.board.ask_row(requested["ask_id"]))
+    assert ask["prompt"] == "Allow codex to delete Apple Music playlist?"
+    assert "fake title" not in ask["detail"]
+    action = {"type": "approve_capability", "approval_id": requested["approval_id"]}
+    attempt = await create(capability_asks, action=action)
+    assert attempt["error"]["code"] == "invalid_arguments"
+    assert core.approvals.get(requested["approval_id"])["status"] == "pending"
 
 
 @pytest.mark.parametrize(

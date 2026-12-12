@@ -39,10 +39,9 @@ client. The repository write allowlist still applies. A client cannot answer
 its own ask except for adding a phone key: that requires `elevate:pair` and a
 signature from a key already trusted by the root helper. No live policy is changed by declaring this scope.
 
-An answer records the owner's decision on that question only. Only an attached
-confirm action can change the narrow settings described below; other answers
-change no permissions or allowlists. Answers never resolve an approval.
-Approvals keep their separate exact-argument, expiring, single-use flow.
+An answer records the owner's decision on that question only. An attached
+confirm action can apply the specific change described below. Ordinary Slate
+answers and Orb notification answers leave capability grants untouched.
 
 `approvals_pending` and `approvals_answer` let `board:answer` holders list and
 answer other clients' pending one-time approvals on the owner's behalf, never
@@ -65,6 +64,20 @@ it by answering yes. Switchboard generates the action summary and forces
 `destructive: true`, which requests Face ID in the Server app. The server trusts
 the answering client's authenticated scope; it does not independently verify Face ID.
 
+With Gitea enabled and the default board repository allowlisted for writes,
+Switchboard creates capability approval asks on the standing **Approvals waiting**
+card. The server-only `approve_capability` action accepts an approval ID and
+uses the pending record's client, registered capability title, safe detail rows
+and expiry to render the question. Switchboard binds the displayed action to the
+record's client, capability and canonical argument hash. It checks that binding
+and pending status again on yes or no and uses the same audited resolver as the
+owner CLI. Only the authenticated `board:answer` surface can answer, and clients
+cannot answer their own asks. A yes grants one exact retry and a no denies it.
+The grant expires on its original schedule and is atomically consumed before
+execution. Slate retires expired or externally resolved asks in housekeeping.
+Slate and Orb delivery run independently and delivery failure leaves the pending
+grant available for owner resolution.
+
 `grant_scope` adds one registered capability scope to an existing policy client.
 `approvals:*` and `board:answer` are never grantable. No action changes repository,
 resource or secure allowlists, confirmation trust, tokens or arbitrary settings.
@@ -79,9 +92,10 @@ then fsync and atomically replace the target with a 0600 file. Existing backups
 are never overwritten. Already-applied actions succeed without another write.
 The policy reloads on its next check; picture roots also update live config.
 Action results are saved with the answer, audited, and included in the card
-comment. Failures save a generic failure result while still recording the answer;
-no and withdrawal apply nothing. A later card-comment failure does not undo a
-saved answer or file change. Action arguments are hashed in audit logs.
+comment. Failures save a safe failure result while still recording the answer.
+For configuration actions, no and withdrawal leave configuration as it was. A
+later card-comment failure does not undo a saved answer or file change. Action
+arguments are hashed in audit logs.
 
 
 ## Root commands

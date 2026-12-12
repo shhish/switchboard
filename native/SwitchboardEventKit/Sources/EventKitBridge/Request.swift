@@ -55,6 +55,7 @@ public enum Operation: String, Codable, Sendable {
   case musicPlaylists = "music.playlists"
   case musicPlaylistTracks = "music.playlist_tracks"
   case musicPlaylistCreate = "music.playlist_create"
+  case musicPlaylistImport = "music.playlist_import"
   case musicPlaylistRename = "music.playlist_rename"
   case musicPlaylistAdd = "music.playlist_add"
   case musicPlaylistRemove = "music.playlist_remove"
@@ -227,7 +228,8 @@ public struct Request: Sendable {
       required = ["reminder_id", "list_ids"]
     case .appleNotesStatus, .appleNotesAccess, .appleNotesSearch, .appleNotesGet,
       .musicStatus, .musicAccess, .musicTracks, .musicArtworkMissing, .musicPlaylists,
-      .musicPlaylistTracks, .musicPlaylistCreate, .musicPlaylistRename, .musicPlaylistAdd,
+      .musicPlaylistTracks, .musicPlaylistCreate, .musicPlaylistImport, .musicPlaylistRename,
+      .musicPlaylistAdd,
       .musicPlaylistRemove, .musicPlaylistDelete, .musicTrackUpdate, .musicTracksDelete,
       .musicArtworkExport, .musicArtworkSet, .musicNowPlaying, .musicControl,
       .notesSearch, .notesGet, .netProbe, .netAccess, .remoteSSH, .thingsStatus, .thingsAccess,

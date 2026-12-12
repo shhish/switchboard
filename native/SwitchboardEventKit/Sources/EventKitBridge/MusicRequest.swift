@@ -9,6 +9,7 @@ public enum MusicLimits {
   public static let maxArtworkTracks = 50
   public static let maxPage = 1000
   public static let maxImageBytes = 10 * 1024 * 1024
+  static let maxPlaylistImportBytes = 64 * 1024
   public static let actions: Set<String> = ["play", "pause", "playpause", "next", "previous", "stop"]
 
   public static func deadline(_ method: Operation) -> Double? {
@@ -20,7 +21,7 @@ public enum MusicLimits {
       .musicArtworkSet:
       return 120
     case .musicTracks, .musicPlaylists, .musicPlaylistTracks, .musicPlaylistCreate,
-      .musicPlaylistRename, .musicPlaylistDelete, .musicArtworkExport:
+      .musicPlaylistImport, .musicPlaylistRename, .musicPlaylistDelete, .musicArtworkExport:
       return 60
     default: return nil
     }
@@ -74,6 +75,12 @@ extension Request {
     else { throw BridgeError("invalid_arguments") }
   }
 
+  private func musicPath() throws {
+    guard let path = text("path"), path.hasPrefix("/"), path.count <= 1024,
+      !path.contains("\u{0}")
+    else { throw BridgeError("invalid_arguments") }
+  }
+
   func validateMusic() throws {
     switch method {
     case .musicStatus, .musicAccess, .musicArtworkMissing, .musicPlaylists, .musicNowPlaying:
@@ -91,6 +98,10 @@ extension Request {
         throw BridgeError("invalid_arguments")
       }
       if args["parent_id"] != nil { try musicID("parent_id") }
+    case .musicPlaylistImport:
+      try musicFields(["path", "parent_id"], required: ["path"])
+      try musicPath()
+      if args["parent_id"] != nil { try musicID("parent_id") }
     case .musicPlaylistRename:
       try musicFields(["playlist_id", "name"], required: ["playlist_id", "name"])
       try musicID("playlist_id")
@@ -98,8 +109,11 @@ extension Request {
         throw BridgeError("invalid_arguments")
       }
     case .musicPlaylistAdd, .musicPlaylistRemove:
-      try musicFields(["playlist_id", "track_ids"], required: ["playlist_id", "track_ids"])
+      var allowed: Set<String> = ["playlist_id", "track_ids"]
+      if method == .musicPlaylistAdd { allowed.insert("source_playlist_id") }
+      try musicFields(allowed, required: ["playlist_id", "track_ids"])
       try musicID("playlist_id")
+      if args["source_playlist_id"] != nil { try musicID("source_playlist_id") }
       _ = try musicIDs("track_ids", max: MusicLimits.maxTracksPerCall)
     case .musicPlaylistDelete:
       try musicFields(["playlist_id"], required: ["playlist_id"])
@@ -124,9 +138,7 @@ extension Request {
     case .musicArtworkSet:
       try musicFields(["track_ids", "path"], required: ["track_ids", "path"])
       _ = try musicIDs("track_ids", max: MusicLimits.maxArtworkTracks)
-      guard let path = text("path"), path.hasPrefix("/"), path.count <= 1024,
-        !path.contains("\u{0}")
-      else { throw BridgeError("invalid_arguments") }
+      try musicPath()
     case .musicControl:
       try musicFields(["action", "playlist_id", "track_id", "shuffle"], required: ["action"])
       guard let action = text("action"), MusicLimits.actions.contains(action) else {

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import re
 import time
 import uuid
 from datetime import UTC, datetime
@@ -9,6 +10,8 @@ from typing import Protocol
 
 from .errors import CapabilityError
 from .names import canonical_name
+
+APPROVAL_ID_PATTERN = r"^apr_[0-9a-f]{32}$"
 
 
 def args_hash(arguments):
@@ -19,7 +22,35 @@ def args_hash(arguments):
 
 
 class ApprovalNotifier(Protocol):
-    async def notify(self, approval: dict) -> None: ...
+    async def notify(self, approval: dict) -> str | None: ...
+
+
+class SlateApprovalNotifier:
+    def __init__(self, core):
+        self.core = core
+
+    async def notify(self, approval):
+        approval_id = approval["approval_id"]
+        requester = self.core.approvals.pending_record(approval_id)["client"]
+        board = self.core.board
+        card = await board.add(
+            "Switchboard",
+            {
+                "title": "Approvals waiting",
+                "body": "Review one-time capability approvals in the Server app.",
+                "column": "Up next",
+            },
+        )
+        result = await board.ask(
+            requester,
+            {
+                "card": card["card"],
+                "kind": "confirm",
+                "action": {"type": "approve_capability", "approval_id": approval_id},
+            },
+            capability_approval=True,
+        )
+        return result["ask"]["id"]
 
 
 class Approvals:
@@ -85,6 +116,18 @@ class Approvals:
             )
         return self.canonical_record(dict(row))
 
+    def pending_record(self, approval_id):
+        if not isinstance(approval_id, str) or not re.fullmatch(APPROVAL_ID_PATTERN, approval_id):
+            raise CapabilityError(
+                "approval_invalid", "Approval does not exist or is not accessible"
+            )
+        row = self.get(approval_id)
+        if row["expires_at"] <= self.now():
+            raise CapabilityError("approval_expired", "Approval expired; request a new one")
+        if row["status"] != "pending":
+            raise CapabilityError("approval_invalid", "Approval is already resolved or used")
+        return row
+
     @staticmethod
     def canonical_record(row):
         old = row["capability"]
@@ -98,7 +141,14 @@ class Approvals:
         return row
 
     def resolve(
-        self, approval_id, *, actor, approve=True, trusted=False, owner_surface_answer=False
+        self,
+        approval_id,
+        *,
+        actor,
+        approve=True,
+        trusted=False,
+        owner_surface_answer=False,
+        expected=None,
     ):
         row = self.get(approval_id)
         if owner_surface_answer:
@@ -111,13 +161,21 @@ class Approvals:
         if row["expires_at"] <= self.now():
             raise CapabilityError("approval_expired", "Approval expired; request a new one")
         status = "approved" if approve else "denied"
+        sql = (
+            "UPDATE approvals SET status=?,resolved_at=? "
+            "WHERE id=? AND status='pending' AND expires_at>?"
+        )
+        params = (status, self.now(), approval_id, self.now())
+        if expected is not None:
+            sql += " AND (client, capability, args_hash) = (?, ?, ?)"
+            params += expected
         with self.db:
-            cursor = self.db.execute(
-                """UPDATE approvals SET status=?,resolved_at=?
-                WHERE id=? AND status='pending' AND expires_at>?""",
-                (status, self.now(), approval_id, self.now()),
-            )
+            cursor = self.db.execute(sql, params)
             if cursor.rowcount != 1:
+                if expected is not None:
+                    current = self.pending_record(approval_id)
+                    if expected != tuple(current[k] for k in ("client", "capability", "args_hash")):
+                        raise CapabilityError("approval_mismatch", "Approval request changed")
                 raise CapabilityError("approval_invalid", "Approval is already resolved or used")
         return {"status": status, "approval_id": approval_id}
 

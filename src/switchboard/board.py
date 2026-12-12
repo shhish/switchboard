@@ -132,9 +132,13 @@ def card_link(link):
 
 def action_markdown(action):
     summary = action["summary"]
-    if action["type"] == "approve_routine":
-        return re.sub(r"([\\`*_{}\[\]<>@])", r"\\\1", summary)
+    if action["type"] in {"approve_routine", "approve_capability"}:
+        return escape_inline(summary)
     return summary
+
+
+def escape_inline(value):
+    return re.sub(r"([\\`*_{}\[\]<>@])", r"\\\1", value)
 
 
 def title_key(value):
@@ -420,7 +424,8 @@ class Board:
                 self.ask_object(r)
                 for r in self.core.storage.db.execute(
                     "SELECT * FROM board_asks WHERE issue_id=? "
-                    "ORDER BY created_at DESC, rowid DESC LIMIT 10",
+                    "ORDER BY (state='open' AND json_extract(spec, '$.action.type') "
+                    "IS 'approve_capability') DESC, created_at DESC, rowid DESC LIMIT 10",
                     (issue["id"],),
                 )
             ],
@@ -972,6 +977,7 @@ class Board:
                 in {
                     "type",
                     "summary",
+                    "approval_id",
                     "routine",
                     "hash",
                     "result",
@@ -1172,14 +1178,28 @@ class Board:
             sql + " ORDER BY created_at DESC LIMIT 1", args
         ).fetchone()
 
-    async def ask(self, client, args, *, signin=False, root_reason=None, routine_snapshot=None):
-        if args.get("action", {}).get("type") == "approve_signin" and not signin:
+    async def ask(
+        self,
+        client,
+        args,
+        *,
+        signin=False,
+        root_reason=None,
+        routine_snapshot=None,
+        capability_approval=False,
+    ):
+        action = args.get("action", {})
+        if action.get("type") == "approve_signin" and not signin:
             raise CapabilityError("invalid_arguments", "Sign-in asks are server-created only")
-        spec = self.ask_spec(args)
+        is_capability = action.get("type") == "approve_capability"
+        if is_capability and (not capability_approval or args["kind"] != "confirm"):
+            raise CapabilityError(
+                "invalid_arguments", "Capability approval asks are server-created only"
+            )
+        spec = None if is_capability else self.ask_spec(args)
         repo, number = self.reference(args["card"])
         async with self._write_lock:
             self.core.policy.require_git_repo(repo)
-            action = args.get("action", {})
             if (
                 action.get("type") == "run_as_root"
                 and action.get("recipe") == "privacy-reset"
@@ -1206,7 +1226,7 @@ class Board:
                             ) from None
                     if action["type"] == "approve_routine" and routine_snapshot is None:
                         self.core.policy.require_scope(client, "routines:propose")
-                    spec["action"] = validate_action(
+                    canonical = validate_action(
                         self.core,
                         args["action"],
                         helper_status=helper_status,
@@ -1216,8 +1236,26 @@ class Board:
                     raise CapabilityError(
                         "invalid_arguments", "Invalid or unavailable ask action"
                     ) from None
-                canonical = spec["action"]
-                if canonical["type"] == "approve_routine":
+                if is_capability:
+                    if canonical["client"] != client:
+                        raise CapabilityError("approval_mismatch", "Approval request changed")
+                    title = canonical["title"]
+                    prompt = f"Allow {client} to {title[0].lower()}{title[1:]}"
+                    target = canonical["target"]
+                    with_target = f"{prompt} ({target})"
+                    if target and len(with_target) < 120 and not SENTENCE_BREAK.search(with_target):
+                        prompt = with_target
+                    spec = self.ask_spec(
+                        {
+                            "kind": "confirm",
+                            "prompt": prompt[:119].rstrip() + "?",
+                            "detail": canonical["summary"][:400].rstrip(),
+                            "yes_label": "Allow once",
+                            "no_label": "Deny",
+                            "destructive": canonical["destructive"],
+                        }
+                    )
+                elif canonical["type"] == "approve_routine":
                     # The app sends a non-destructive confirm in one tap. Keep the
                     # quick answer prompt and buttons as server-authored as the summary.
                     spec["prompt"] = canonical["summary"].partition(". ")[0] + "?"
@@ -1235,6 +1273,7 @@ class Board:
                     spec["destructive"] = False
                 else:
                     spec["destructive"] = True
+                spec["action"] = canonical
             pictures = self.picture_inputs(args)
             option_pictures = {o["id"] for o in args.get("options", []) if "image" in o}
             for option in spec["options"]:
@@ -1243,7 +1282,7 @@ class Board:
             summary = self.summary(issue, repo, column)
             if issue["state"] != "open" or column == "Done":
                 raise CapabilityError("invalid_arguments", "reopen the card first")
-            if summary["asks_open"] >= 5:
+            if not is_capability and summary["asks_open"] >= 5:
                 raise CapabilityError("invalid_arguments", "At most five open asks per card")
             return_column = column
             if column == "Needs you":
@@ -1266,8 +1305,9 @@ class Board:
                 self.copy_pictures(ask_id, pictures)
                 if column != "Needs you":
                     await self.move_ask_card(board, issue, "Needs you")
-                lines = [f"**{client}** asks: {spec['prompt']}"]
-                if spec["detail"]:
+                prompt = escape_inline(spec["prompt"]) if is_capability else spec["prompt"]
+                lines = [f"**{client}** asks: {prompt}"]
+                if spec["detail"] and not is_capability:
                     lines.extend(["", spec["detail"]])
                 if "action" in spec:
                     lines.extend(["", "Switchboard action: " + action_markdown(spec["action"])])
@@ -1363,22 +1403,46 @@ class Board:
             payload={"column_id": board["columns"][column]},
         )
 
-    async def finish_ask(self, client, args, *, withdraw=False):
+    async def prune_capability_asks(self):
+        stale = self.core.storage.db.execute(
+            "SELECT ask_id, approvals.status FROM board_asks LEFT JOIN approvals "
+            "ON approvals.id=json_extract(spec, '$.action.approval_id') "
+            "WHERE state='open' AND json_extract(spec, '$.action.type')='approve_capability' "
+            "AND (approvals.id IS NULL OR approvals.status!='pending' OR approvals.expires_at<=?) "
+            "ORDER BY board_asks.created_at LIMIT 20",
+            (self.core.approvals.now(),),
+        ).fetchall()
+        for row in stale:
+            receipt = (
+                "Approval expired. Request a new one"
+                if row["status"] == "pending"
+                else "Approval is no longer pending"
+            )
+            try:
+                await self.finish_ask(
+                    "Switchboard", {"ask_id": row["ask_id"]}, withdraw=True, retirement=receipt
+                )
+            except CapabilityError:
+                if self.ask_row(row["ask_id"])["state"] == "open":
+                    raise
+
+    async def finish_ask(self, client, args, *, withdraw=False, retirement=None):
         async with self._write_lock:
             row = self.ask_row(args["ask_id"])
             stored_action = json.loads(row["spec"]).get("action", {})
+            is_capability = stored_action.get("type") == "approve_capability"
             pairing = (
                 stored_action.get("type") == "run_as_root"
                 and stored_action.get("kind") == "add-key"
             )
             if pairing and not withdraw:
                 self.core.policy.require_scope(client, "elevate:pair")
-            if (
-                withdraw
-                and row["asker"] != client
-                or not withdraw
-                and row["asker"] == client
-                and not pairing
+            if withdraw and is_capability and retirement is None:
+                raise CapabilityError(
+                    "resource_denied", "Capability approval asks close on resolution or expiry"
+                )
+            if (withdraw and row["asker"] != client and retirement is None) or (
+                not withdraw and row["asker"] == client and not pairing
             ):
                 raise CapabilityError(
                     "resource_denied",
@@ -1410,7 +1474,11 @@ class Board:
                 answer, rendered = self.validate_answer(
                     "secret", spec, await self.take_secret(row, spec, args["answer"], client)
                 )
-            if not withdraw and "action" in spec and answer.get("choice") == ["yes"]:
+            if (
+                not withdraw
+                and "action" in spec
+                and (is_capability or answer.get("choice") == ["yes"])
+            ):
                 action = spec["action"]
                 if action["type"] == "run_as_root":
                     # The answer and running nonce are durable before contacting the helper.
@@ -1429,7 +1497,15 @@ class Board:
                         self.ask_row(row["ask_id"]), spec, args["answer"].get("signature")
                     )
                 else:
-                    action.update(await apply_action(self.core, row["ask_id"], action))
+                    action.update(
+                        await apply_action(
+                            self.core,
+                            row["ask_id"],
+                            action,
+                            client=client,
+                            approve=answer.get("choice") == ["yes"],
+                        )
+                    )
                 self.core.audit.append(
                     client=client,
                     capability="board_answer",
@@ -1459,6 +1535,8 @@ class Board:
             with self.core.storage.db as db:
                 if withdraw:
                     spec["closed_at"] = datetime.now(UTC).isoformat()
+                    if retirement is not None:
+                        spec["action"].update(result="failed", message=retirement)
                     db.execute(
                         "UPDATE board_asks SET state='withdrawn', spec=? WHERE ask_id=?",
                         (json.dumps(spec), row["ask_id"]),
@@ -1478,7 +1556,7 @@ class Board:
             if spec.get("action", {}).get("result") == "running":
                 self.core.root_actions.schedule(row["ask_id"])
             prompt = json.loads(row["spec"])["prompt"]
-            body = (
+            body = retirement or (
                 f"**{client}** withdrew the ask: {prompt}"
                 if withdraw
                 else f"**{client}** answered **{row['asker']}**: {rendered}"

@@ -287,7 +287,8 @@ public actor NativeBackend: EventKitBackend {
       result = ["reminder": Self.reminderRow(reminder).json]
     case .appleNotesStatus, .appleNotesAccess, .appleNotesSearch, .appleNotesGet,
       .musicStatus, .musicAccess, .musicTracks, .musicArtworkMissing, .musicPlaylists,
-      .musicPlaylistTracks, .musicPlaylistCreate, .musicPlaylistRename, .musicPlaylistAdd,
+      .musicPlaylistTracks, .musicPlaylistCreate, .musicPlaylistImport, .musicPlaylistRename,
+      .musicPlaylistAdd,
       .musicPlaylistRemove, .musicPlaylistDelete, .musicTrackUpdate, .musicTracksDelete,
       .musicArtworkExport, .musicArtworkSet, .musicNowPlaying, .musicControl,
       .thingsStatus, .thingsAccess, .thingsLists, .thingsSearch,

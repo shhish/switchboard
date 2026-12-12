@@ -3,8 +3,10 @@
 import asyncio
 import json
 import os
+import plistlib
 import re
 import stat
+import struct
 import tempfile
 import time
 from datetime import datetime
@@ -86,6 +88,27 @@ PLAYER = record(
 )
 IDS = array(ID, 200)
 ARTWORK_IDS = array(ID, 50)
+# Artist and contains were verified with a live Music import. The other
+# field and operator codes come from the iTunes format and are unverified in Music.
+SMART_FIELDS = {
+    "name": 0x02,
+    "album": 0x03,
+    "artist": 0x04,
+    "genre": 0x08,
+    "comment": 0x0E,
+    "composer": 0x12,
+    "album_artist": 0x47,
+}
+SMART_OPERATORS = {
+    "is": 0x01000001,
+    "contains": 0x01000002,
+    "starts_with": 0x01000004,
+    "ends_with": 0x01000008,
+    "is_not": 0x03000001,
+    "does_not_contain": 0x03000002,
+}
+SMART_MATCH = {"all": 0, "any": 1}
+SMART_PLAYLIST = record(**(PLAYLIST["properties"] | {"kind": enum("smart")}))
 # All methods are explicitly admitted. Access prompting uses a separate owner-only entry point.
 METHODS = {
     "status": (10, STATUS),
@@ -94,6 +117,7 @@ METHODS = {
     "playlists": (60, record(playlists=array(PLAYLIST, 20_000))),
     "playlist_tracks": (60, record(total=COUNT, ids=array(ID, PAGE_SIZE))),
     "playlist_create": (60, record(playlist=PLAYLIST)),
+    "playlist_import": (60, record(playlist=SMART_PLAYLIST)),
     "playlist_rename": (60, record(playlist=PLAYLIST)),
     "playlist_add": (120, record(added=COUNT, missing=IDS)),
     "playlist_remove": (120, record(removed=COUNT, missing=IDS)),
@@ -117,6 +141,7 @@ METHODS = {
 }
 WRITES = {
     "playlist_create",
+    "playlist_import",
     "playlist_rename",
     "playlist_add",
     "playlist_remove",
@@ -166,6 +191,38 @@ def image_format(header):
     return None
 
 
+def smart_playlist_xml(name, match, rules):
+    criteria = bytearray(
+        struct.pack(">4sIII120x", b"SLst", 0x00010001, len(rules), SMART_MATCH[match])
+    )
+    for rule in rules:
+        value = rule["value"].encode("utf-16-be")
+        criteria.extend(
+            struct.pack(
+                ">II44xI",
+                SMART_FIELDS[rule["field"]],
+                SMART_OPERATORS[rule["operator"]],
+                len(value),
+            )
+        )
+        criteria.extend(value)
+    return plistlib.dumps(
+        {
+            "Major Version": 1,
+            "Minor Version": 1,
+            "Tracks": {},
+            "Playlists": [
+                {
+                    "Name": name,
+                    "Smart Info": bytes([1, 1, 0, 1]) + bytes(108),
+                    "Smart Criteria": bytes(criteria),
+                    "Playlist Items": [],
+                }
+            ],
+        }
+    )
+
+
 class Music(EventKit):
     def __init__(self, config):
         super().__init__(config, backend="music")
@@ -207,9 +264,9 @@ class Music(EventKit):
                 validate_track(data["track"])
             if operation == "playlist_rename" and data["playlist"]["id"] != args["playlist_id"]:
                 raise invalid_response()
-            if operation == "playlist_create" and data["playlist"]["parent_id"] != args.get(
+            if operation in {"playlist_create", "playlist_import"} and data["playlist"][
                 "parent_id"
-            ):
+            ] != args.get("parent_id"):
                 raise invalid_response()
             if "missing" in data:
                 validate_write_counts(data, args["track_ids"])
@@ -229,6 +286,30 @@ class Music(EventKit):
     async def request_access(self):
         """Local authenticated owner CLI only."""
         return project_result(await self._request("music.request_access", {}, 180), STATUS)
+
+    async def import_smart_playlist(self, name, rules, match="all", parent_id=None):
+        self.require_enabled()
+        try:
+            data = smart_playlist_xml(name, match, rules)
+        except ValueError:
+            raise CapabilityError(
+                "invalid_arguments", "Playlist name and rules must be valid Unicode for Music"
+            ) from None
+        try:
+            folder = self.artwork_subdir("import", create=True)
+            with tempfile.NamedTemporaryFile(
+                dir=folder, suffix=".xml", delete_on_close=False
+            ) as file:
+                file.write(data)
+                file.close()
+                args = {"path": file.name}
+                if parent_id is not None:
+                    args["parent_id"] = parent_id
+                return await self.call("music.playlist_import", args)
+        except (OSError, ValueError):
+            raise CapabilityError(
+                "backend_error", "Could not stage the smart playlist in the Music import directory"
+            ) from None
 
     async def probe(self):
         if not self.config.backends["music"]["enabled"]:

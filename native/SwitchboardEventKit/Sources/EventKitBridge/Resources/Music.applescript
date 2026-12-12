@@ -9,12 +9,23 @@ on rangeFor(total, offsetN, limitN)
   return {a, b}
 end rangeFor
 
-on trackColumns(theTracks)
+-- Music's ranged references ("tracks 1 thru 1000") drop or lose items, so always fetch
+-- whole lists in one Apple Event and slice locally. a/b are 1-based and inclusive; a = 0
+-- returns every row.
+on sliceOf(values, a, b)
+  if a = 0 then return values
+  return items a thru b of values
+end sliceOf
+
+on trackColumns(theTracks, a, b)
   tell application "/System/Applications/Music.app"
-    set cols to {persistent ID, name, artist, album, album artist, genre, year, duration, played count, skipped count, rating, favorited, disliked, date added, played date, kind} of theTracks
-    set cloudValues to cloud status of theTracks
+    set cols to {persistent ID, name, artist, album, album artist, genre, year, duration, played count, skipped count, rating, favorited, disliked, date added, played date, kind, cloud status} of theTracks
   end tell
-  return {|ids|:item 1 of cols, |names|:item 2 of cols, |artists|:item 3 of cols, |albums|:item 4 of cols, |album_artists|:item 5 of cols, |genres|:item 6 of cols, |years|:item 7 of cols, |durations|:item 8 of cols, |plays|:item 9 of cols, |skips|:item 10 of cols, |ratings|:item 11 of cols, |favorited|:item 12 of cols, |disliked|:item 13 of cols, |added|:item 14 of cols, |played|:item 15 of cols, |kinds|:item 16 of cols, |clouds|:cloudValues}
+  set out to {}
+  repeat with col in cols
+    set end of out to my sliceOf(contents of col, a, b)
+  end repeat
+  return {|ids|:item 1 of out, |names|:item 2 of out, |artists|:item 3 of out, |albums|:item 4 of out, |album_artists|:item 5 of out, |genres|:item 6 of out, |years|:item 7 of out, |durations|:item 8 of out, |plays|:item 9 of out, |skips|:item 10 of out, |ratings|:item 11 of out, |favorited|:item 12 of out, |disliked|:item 13 of out, |added|:item 14 of out, |played|:item 15 of out, |kinds|:item 16 of out, |clouds|:item 17 of out}
 end trackColumns
 
 on listTracks(offsetN, limitN)
@@ -25,8 +36,8 @@ on listTracks(offsetN, limitN)
     end tell
     if offsetN ≥ total then return {|total|:total, |empty|:true}
     set {a, b} to my rangeFor(total, offsetN, limitN)
-    tell application "/System/Applications/Music.app" to set theTracks to a reference to (tracks a thru b of library playlist 1)
-    return {|total|:total} & my trackColumns(theTracks)
+    tell application "/System/Applications/Music.app" to set theTracks to a reference to (every track of library playlist 1)
+    return {|total|:total} & my trackColumns(theTracks, a, b)
   end timeout
 end listTracks
 
@@ -36,7 +47,7 @@ on getTracks(trackIds)
   tell application "/System/Applications/Music.app"
     repeat with tid in trackIds
       set matches to (a reference to (every track of library playlist 1 whose persistent ID is (contents of tid)))
-      if (count of matches) > 0 then set end of out to my trackColumns(matches)
+      if (count of matches) > 0 then set end of out to my trackColumns(matches, 0, 0)
     end repeat
   end tell
   return {|rows|:out}
@@ -65,12 +76,17 @@ on findPlaylist(pid)
 end findPlaylist
 
 on findTrack(tid)
+  tell application "/System/Applications/Music.app" to set libraryP to a reference to library playlist 1
+  return my findTrackInPlaylist(tid, libraryP)
+end findTrack
+
+on findTrackInPlaylist(tid, srcPlaylist)
   tell application "/System/Applications/Music.app"
-    set matches to (every track of library playlist 1 whose persistent ID is tid)
+    set matches to (every track of srcPlaylist whose persistent ID is tid)
     if (count of matches) = 0 then return missing value
     return item 1 of matches
   end tell
-end findTrack
+end findTrackInPlaylist
 
 on playlistKind(p)
   tell application "/System/Applications/Music.app"
@@ -106,7 +122,8 @@ end playlistRecord
 on listPlaylists()
   with timeout of 60 seconds
     set out to {}
-    tell application "/System/Applications/Music.app" to set ps to every user playlist
+    -- Folder playlists are a separate class: "every user playlist" omits them.
+    tell application "/System/Applications/Music.app" to set ps to (every folder playlist) & (every user playlist)
     repeat with p in ps
       set end of out to my playlistRecord(contents of p)
     end repeat
@@ -117,12 +134,11 @@ end listPlaylists
 on playlistTracks(pid, offsetN, limitN)
   with timeout of 60 seconds
     set p to my findPlaylist(pid)
-    tell application "/System/Applications/Music.app"
-      set total to count of tracks of p
-      if offsetN ≥ total then return {|total|:total, |ids|:{}}
-      set {a, b} to my rangeFor(total, offsetN, limitN)
-      return {|total|:total, |ids|:persistent ID of tracks a thru b of p}
-    end tell
+    tell application "/System/Applications/Music.app" to set allIds to persistent ID of every track of p
+    set total to count allIds
+    if offsetN ≥ total then return {|total|:total, |ids|:{}}
+    set {a, b} to my rangeFor(total, offsetN, limitN)
+    return {|total|:total, |ids|:items a thru b of allIds}
   end timeout
 end playlistTracks
 
@@ -149,6 +165,37 @@ on createPlaylist(newName, parentId)
   end timeout
 end createPlaylist
 
+on importPlaylist(posixPath, newName, parentId)
+  with timeout of 60 seconds
+    if parentId is not "" then
+      set folderP to my findPlaylist(parentId)
+      my requireKind(folderP, {"folder"})
+    end if
+    tell application "/System/Applications/Music.app"
+      set existingIds to persistent ID of every user playlist
+      add (POSIX file posixPath)
+      set p to missing value
+      repeat with candidate in (every user playlist whose name is newName)
+        set candidateId to persistent ID of candidate
+        considering case
+          if (name of candidate is newName) and (existingIds does not contain candidateId) then
+            if p is not missing value then error "Ambiguous import" number -27002
+            set p to contents of candidate
+          end if
+        end considering
+      end repeat
+      if p is missing value then error "Missing" number -27002
+      my requireKind(p, {"smart"})
+      if parentId is not "" then
+        set newId to persistent ID of p
+        move p to folderP
+        set p to my findPlaylist(newId)
+      end if
+    end tell
+    return {|playlist|:my playlistRecord(p)}
+  end timeout
+end importPlaylist
+
 on renamePlaylist(pid, newName)
   with timeout of 60 seconds
     set p to my findPlaylist(pid)
@@ -158,14 +205,20 @@ on renamePlaylist(pid, newName)
   end timeout
 end renamePlaylist
 
-on addTracks(pid, trackIds)
+on addTracks(pid, trackIds, sourceId)
   with timeout of 120 seconds
     set p to my findPlaylist(pid)
     my requireKind(p, {"user"})
+    if sourceId is "" then
+      tell application "/System/Applications/Music.app" to set srcPlaylist to a reference to library playlist 1
+    else
+      set srcPlaylist to my findPlaylist(sourceId)
+      my requireKind(srcPlaylist, {"user", "smart"})
+    end if
     set addedCount to 0
     set missingIds to {}
     repeat with tid in trackIds
-      set t to my findTrack(contents of tid)
+      set t to my findTrackInPlaylist(contents of tid, srcPlaylist)
       if t is missing value then
         set end of missingIds to contents of tid
       else

@@ -455,6 +455,15 @@ of a routine write in the same room. A `false_off` records renewed occupancy
 within five minutes of a routine turning off a light. The learner groups at
 least three such returns within 14 days under the same historical hold. It adds
 the 90th-percentile gap and 30 seconds to that hold, then rounds up to 30 seconds.
+An unattributed report matching the accessory, characteristic and value of
+an accepted routine write within 60 seconds is journaled with
+`attribution: inferred`. Each accepted write can explain one report. A report
+with a different value can still provide manual evidence.
+
+Run `python3 scripts/journal_misattribution_report.py --since <ISO> --until <ISO>`
+from the checkout to estimate how many past overrides match this rule.
+The estimate uses the routine write summaries and device rows from the
+read-only `home_journal` tool.
 
 Use `home_insights` to see patterns with journal evidence and
 `home_suggestions {status: new}` to find proposed changes. The learner runs at

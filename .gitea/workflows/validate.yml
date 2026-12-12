@@ -45,5 +45,17 @@ jobs:
       - name: Tests
         # A self-hosted runner may export SIM_LEASE (a capacity queue command) so
         # parallel suites wait for room instead of failing timing tests under load.
+        # The Python suite cannot exercise native/ (the Swift helper and its AppleScript),
+        # so a PR that changes nothing else skips it. Any other path, or a base that moved
+        # (its files appear in the diff too), runs the full suite.
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
+          if [ "${{ github.event_name }}" = pull_request ] &&
+             git fetch -q --depth=1 origin "$BASE_REF" &&
+             changed="$(git diff --name-only FETCH_HEAD HEAD)" && [ -n "$changed" ] &&
+             ! printf '%s\n' "$changed" | grep -qv '^native/'; then
+            echo "Only native/ changed; the Python suite does not cover it"
+            exit 0
+          fi
           ${SIM_LEASE:+"$SIM_LEASE" run --class ci --owner switchboard-ci --} .venv/bin/pytest -q

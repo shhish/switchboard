@@ -144,7 +144,7 @@ all pictures until pruning after 30 days closed. There may be five open asks per
 When the last ask is answered or withdrawn, an open card still in Needs you returns to its saved column without
 changing its claim. Other moves and issue state are respected. `board_list` includes
 up to three oldest open asks per card and ten recent answers from the last 72 hours;
-`board_card` includes the latest ten asks. Large asks can reduce the number of
+`board_card` includes up to ten asks, with open capability approvals first. Large asks can reduce the number of
 cards or asks returned to stay within result size limits; `truncated` marks this.
 All ask and answer text is untrusted.
 
@@ -172,11 +172,18 @@ in the ask spec; the returned action contains its type, summary and, after yes,
 `result` (`applied`, `already` or `failed`) plus a safe message.
 
 Only the owner's answering surface with `board:answer` can apply the action by
-answering yes to another client's open ask. No and withdrawal apply nothing.
+answering yes to another client's open ask. For configuration changes, no and
+withdrawal leave configuration as it was.
 Yes validates again, saves a private backup and atomically updates the real file.
 Picture roots take effect immediately; policy reloads on the next check. Read
 the result before continuing: a failed action still records the answer, and a
 later card-comment failure does not undo an applied action or saved answer.
+
+Switchboard creates its own `approve_capability` asks under **Needs you →
+Approvals waiting** when Slate is configured. Wait on the `ask_id` from the
+original tool result with `board_ask_wait`. A yes with an applied action approves
+that grant for one exact retry using `approval_id`. A no denies it. Switchboard
+retires expired and externally resolved approval asks.
 
 Ask creation is stored after Gitea writes succeed. Answers and withdrawals are
 stored before posting their comments and returning the card. If a later Gitea write
@@ -188,7 +195,7 @@ again. A failed creation comment can leave the card in Needs you without an ask.
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
 | `board_ask` rejects an option `image` or a picture | The file is outside the configured picture roots, not PNG/JPEG, or over 360 KiB | Save it under `~/workspace/projects/artifacts` (or ask for a new root with an `add_ask_media_root` action) and shrink it with `sips -Z 1200` |
-| A tool call returns `approval_required` | The capability needs the owner's one-time approval | Tell the owner it is waiting in the Server app under Needs you; after approval retry the identical call with `approval_id` |
+| A tool call returns `approval_required` | The capability needs the owner's one-time approval | When `ask_id` is present, point the owner to Needs you and use `board_ask_wait`. After approval, retry the identical call with `approval_id`. |
 | `board_ask_wait` times out | The owner hasn't answered yet | Carry on with work that doesn't depend on it; the answer appears in `board_card` and the next session brief. Don't re-ask |
 | A card is in Needs you but shows no open ask | Ask creation stored the ask but its card comment failed (Gitea write error) | Read `board_card`; if the ask is missing, ask again once with the same wording |
 | `board_add` returns `duplicate: true` | An open card with that title already exists | Comment on the existing card with `board_comment` instead of creating another |

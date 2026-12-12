@@ -5,15 +5,15 @@
 **One set of hands in your house for every AI agent you use.**
 
 Ask Claude to wake the PS5. Ask Codex why Sonarr restarted at 3am. Ask ChatGPT to dim the bedroom lights.<br/>
-They all go through the same 223 tools, one rulebook and one audit log, running on your own Mac.
+They all go through the same 224 tools, one rulebook and one audit log, running on your own Mac.
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![223 tools](https://img.shields.io/badge/tools-223-success?style=flat-square)
+![224 tools](https://img.shields.io/badge/tools-224-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 223 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 224 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -61,7 +61,7 @@ More things you can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 223 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 224 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -86,14 +86,14 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 | **Answer on Slate**<br/><sub>`board_ask` · `board_answer`</sub> | Yes/no, choice, text, forms and plans in the Server app, with evidence, pictures on all 8 choices and up to 4 captioned pictures per question. Card titles fit in 70 characters, prompts in 120 and question details in 400. Agents can wait or read answers in their next brief. |
 | **Hand over a key**<br/><sub>`board_ask` · `board_answer`</sub> | An agent asks for an API key; your answer goes straight into an allowlisted Keychain item or 0600 file. The board, comments, audit log and app keep only "provided", and no tool reads it back. |
 | **Approve owner changes**<br/><sub>`board_ask` · `board_answer`</sub> | Approve a client permission, picture directory or secret destination in the Server app. Switchboard describes the change, requests Face ID, applies it and keeps a backup. |
-| **Allow once from your phone**<br/><sub>`approvals_pending` · `approvals_answer`</sub> | Review safe action details and answer another client's pending one-time approval from Needs you in the Server app. |
+| **Allow once from your phone**<br/><sub>`board_answer` · `approvals_answer`</sub> | With Slate enabled, one-time capability approvals appear under **Needs you** in the Server app. Review the details, then allow one exact retry or deny the request. |
 | **Approve Mac root commands**<br/><sub>`elevate_*` · 4 tools</sub> | Approve recipes or custom commands in the Server iPhone app with Face ID. Its Secure Enclave signs the request; the native root helper verifies and runs it. Switchboard posts the result on Slate. |
 | 🎮 **Play**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; list your games, launch or close one. |
 | 🛡️ **Home network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home on the Pi: what it answered and blocked, for which devices; inspect query logs, allow or block domains, refresh filter lists and pause blocking. |
 | 💡 **Run the house**<br/><sub>`home_*` `routines_*` · 51 tools</sub> | Lights, scenes and routines in Apple Home. Agents can turn on low-risk routines with your permission. Review higher-risk routines in one tap. Branch and set time limits in workflows, get a daily digest, and replay recorded lighting on vacation. |
 | ✅ **Get things done**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete; create Things projects while the Mac is locked. |
 | 📚 **Remember things**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Search Apple Notes, your Obsidian vault and recipes, request books, and learn your names for things. |
-| 🎵 **Listen**<br/><sub>`music_*` · 15 tools</sub> | Analyze your Apple Music library, build playlists, edit ratings and artwork, and control playback. |
+| 🎵 **Listen**<br/><sub>`music_*` · 16 tools</sub> | Analyze your Apple Music library, build regular and live-updating smart playlists, edit ratings and artwork, and control playback. |
 | 🧠 **Share what agents learn**<br/><sub>`memory_*` · 11 tools</sub> | Durable facts and preferences for Claude, Codex and ChatGPT; source history, scoped search and Markdown import/export, kept current with daily review findings and owner digests. |
 | 🕵️ **Keep an eye on the agents**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A tamper-evident log of every call, "why did that happen?", and "tell me when". |
 | 🌦️ **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
@@ -197,6 +197,7 @@ Local Git reads stay under configured roots; merges and release tags pin the SHA
   A return-home signal can start a routine while Home Presence is off. Scene runs and restores report which devices were applied, skipped or interrupted.
 - **Dog walks and window advice.** Log walks from Apple Home lock and foyer activity, get a vacation sitter reminder, and use NWS forecasts for rain and window advice.
 - **Home journal and learning:** See attributed device changes, room occupancy and routine outcomes. Switchboard computes room rhythms and proposes changes based on repeated patterns. You decide whether to accept them.
+  Delayed reports that match an accepted routine write are attributed to that routine, keeping them out of manual override and presence evidence.
 - **House variables and events:** routines can share house modes and settings, track room occupancy with motion sensors, follow day and night schedules, and react to named events like Bedtime.
 - A routine follows HomeRelay's event stream from where it left off, so a restart misses nothing; its runs and waits survive restarts too. It never re-triggers itself on its own writes, and five failures in a row turn it off.
 </details>
@@ -213,7 +214,7 @@ Local Git reads stay under configured roots; merges and release tags pin the SHA
 <details>
 <summary><b>Listen</b> · <code>music_*</code></summary>
 
-- **Apple Music:** library reports and track search, playlist edits, ratings, artwork and playback. Deleting tracks from the library or deleting a playlist requires a one-time approval.
+- **Apple Music:** library reports and track search, playlist edits and merges (including songs saved only to a playlist), live-updating smart playlists, ratings, artwork and playback. Deleting tracks from the library or deleting a playlist requires a one-time approval.
 - **Owner setup:** deploy the signed helper, then run `scripts/owner-enable-music.sh` locally to grant Music Automation access.
 </details>
 

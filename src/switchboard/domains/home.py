@@ -2,6 +2,7 @@
 
 import base64
 import json
+from contextlib import nullcontext
 from hashlib import sha256
 from urllib.parse import quote
 
@@ -221,6 +222,26 @@ async def set_accessory(core, client, args, secure):
             path += "/toggle"
         payload = {} if action == "toggle" else {"on": action == "on"}
         method = "POST"
+    if action == "set":
+        target, target_value = matches[0], payload["value"]
+    elif action == "toggle":
+        target = target_value = None
+    else:
+        # Match HomeRelay's "on" alias: writable on first, then active,
+        # with the primary service first within each type.
+        power = [
+            (char["type"] != "on", service.get("primary") is not True, char)
+            for service in row["services"]
+            if service["type"] != "accessoryInformation"
+            for char in service["characteristics"]
+            if isinstance(char, dict)
+            and isinstance(char.get("id"), str)
+            and char.get("writable") is True
+            and char.get("type") in {"on", "active"}
+        ]
+        target = min(power, key=lambda item: item[:2], default=(False, False, None))[2]
+        target_value = payload["on"]
+    target_id = target["id"] if target else None
     cap = "home_set_secure" if secure else "home_set"
     replay = core.routines.replay if core.routines is not None else None
     is_replay = ROUTINE_CAUSE.get() == REPLAY_ACTOR
@@ -245,22 +266,31 @@ async def set_accessory(core, client, args, secure):
         elif replay and replay.active():
             replay.forget_light(row["id"])
         index = core.routines.index if core.routines is not None else None
-        cid = matches[0]["id"] if action == "set" else None
-        char = index.chars.get(cid) if index is not None else None
+        char = index.chars.get(target_id) if index is not None else None
+        receipt_id = target_id if action == "set" else row["id"]
         epoch = char["reachability_epoch"] if char else None
         receipt = None
         writer = ROUTINE_WRITE.get()
         if index is not None and writer and not is_replay:
             with journal_guard("capture a routine write"):
                 receipt = core.routines.prepare_write_receipt(*writer, args)
-        reply = await core.backends.request("home", path, payload=payload, method=method)
-        if char and isinstance(reply, dict) and reply.get("id") == cid:
-            value = reply.get("value", payload["value"])
-            index.write_ack(cid, value, epoch, int(core.routines.clock() * 1000))
-            if writer and not is_replay:
+        echo = nullcontext()
+        if target and index is not None and writer and not is_replay:
+            # Track tagged reports that arrive while HomeRelay is sending its receipt.
+            echo = core.routines.track_echo_write(
+                row["id"], target, target_value, ROUTINE_CAUSE.get()
+            )
+        with echo as write:
+            reply = await core.backends.request("home", path, payload=payload, method=method)
+            accepted = isinstance(reply, dict) and reply.get("id") == receipt_id
+            if accepted and write is not None:
                 with journal_guard("record an accepted routine write for echo matching"):
-                    core.routines.remember_echo_write(row["id"], char, value, ROUTINE_CAUSE.get())
-        if receipt and isinstance(reply, dict) and reply.get("id") == (cid or row["id"]):
+                    core.routines.remember_echo_write(row["id"], write)
+        if accepted and action == "set" and char:
+            # This value may still reflect HomeKit's pre-write cache.
+            value = reply.get("value", target_value)
+            index.write_ack(target_id, value, epoch, int(core.routines.clock() * 1000))
+        if receipt and accepted:
             with journal_guard("record a routine write"), core.routines.store.db:
                 receipt()
         return reply

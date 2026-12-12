@@ -10,7 +10,11 @@ secret provisioning, tunnel switch or backend mutation is part of this build.
 - [x] Python `music_*` tools for reports, search, playlists, track updates, artwork
   and playback over the signed helper. Library and artwork scans are cached in
   memory. Playlist and library deletion use one-time approval; audit hashes
-  private search terms, IDs, names and paths.
+  private search terms, smart playlist rules, IDs, names and paths.
+- [x] Create live-updating Apple Music smart playlists with all or any text
+  rules. The native helper validates the playlist XML before importing it.
+- [x] Copy tracks from a user or smart playlist, including streamed tracks
+  saved only to that playlist.
 - [ ] Deploy the matching native helper and verify Automation and library reads
   after the owner enables the backend and its separate Music scopes.
 
@@ -64,6 +68,9 @@ secret provisioning, tunnel switch or backend mutation is part of this build.
 - [x] The home journal records attributed HomeRelay changes, occupancy sessions,
   house events and variables, routine outcomes, overrides and issue transitions.
   Switchboard keeps detail for 24 months and compacts older rows into monthly totals.
+- [x] An unattributed device report can confirm one accepted routine write to the
+  same accessory, characteristic and value within 60 seconds. Inferred writes
+  are excluded from manual learning, presence and adaptive-scene hand changes.
 - [x] Nightly statistics compute weekday and weekend occupancy rhythms, typical
   routine times and suggestions with journal evidence. Silent occupancy sensors
   appear in Home issues. Suggested changes use the existing policy and approval paths.

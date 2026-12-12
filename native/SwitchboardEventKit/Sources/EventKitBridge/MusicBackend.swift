@@ -13,7 +13,7 @@ public protocol MusicScriptRunner {
 public enum MusicDescriptors {
   static let handlers: Set<String> = [
     "listTracks", "getTracks", "artworkMissing", "listPlaylists", "playlistTracks",
-    "createPlaylist", "renamePlaylist", "addTracks", "removeTracks", "deletePlaylist",
+    "createPlaylist", "importPlaylist", "renamePlaylist", "addTracks", "removeTracks", "deletePlaylist",
     "updateTracks", "deleteTracks", "exportArtwork", "setArtwork", "nowPlaying", "control",
   ]
 
@@ -266,12 +266,16 @@ public final class MusicBackend {
             parameters: [D.text(request.text("playlist_id")!), D.text(request.text("name")!)]))
       guard let playlist = raw["playlist"] else { throw BridgeError("backend_error") }
       return ["playlist": try Self.playlist(playlist)]
+    case .musicPlaylistImport:
+      let raw = try object(
+        importPlaylist(r, path: request.text("path")!, parentID: request.text("parent_id") ?? ""))
+      guard let playlist = raw["playlist"] else { throw BridgeError("backend_error") }
+      return ["playlist": try Self.playlist(playlist)]
     case .musicPlaylistAdd, .musicPlaylistRemove:
       let adding = request.method == .musicPlaylistAdd
-      let raw = try object(
-        r.run(
-          adding ? "addTracks" : "removeTracks",
-          parameters: [D.text(request.text("playlist_id")!), D.list(ids)]))
+      var parameters = [D.text(request.text("playlist_id")!), D.list(ids)]
+      if adding { parameters.append(D.text(request.text("source_playlist_id") ?? "")) }
+      let raw = try object(r.run(adding ? "addTracks" : "removeTracks", parameters: parameters))
       return try Self.counted(raw, key: adding ? "added" : "removed")
     case .musicPlaylistDelete:
       let raw = try object(
@@ -455,7 +459,7 @@ public final class MusicBackend {
     ]
   }
 
-  // MARK: artwork files
+  // MARK: import and artwork files
 
   private func directory(_ name: String) throws -> URL {
     let fm = FileManager.default
@@ -469,6 +473,75 @@ public final class MusicBackend {
       info.st_uid == getuid()
     else { throw BridgeError("resource_denied") }
     return dir
+  }
+
+  private func importPlaylist(_ runner: any MusicScriptRunner, path: String, parentID: String)
+    throws -> NSAppleEventDescriptor
+  {
+    let dir = artworkRoot.appendingPathComponent("import", isDirectory: true).standardizedFileURL
+    let url = URL(fileURLWithPath: path).standardizedFileURL
+    guard url.deletingLastPathComponent().path == dir.path, url.pathExtension == "xml" else {
+      throw BridgeError("resource_denied")
+    }
+    for folder in [artworkRoot, dir] {
+      var info = stat()
+      guard lstat(folder.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR,
+        info.st_uid == getuid(), (info.st_mode & 0o022) == 0
+      else { throw BridgeError("resource_denied") }
+    }
+    let playlist = try validatedPlaylist(url)
+
+    // Music reopens the path. Give it a private copy of the validated fields so
+    // replacing the original file or adding other plist keys cannot change the import.
+    let fm = FileManager.default
+    let staging = dir.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    let file = staging.appendingPathComponent("playlist.xml")
+    let document: [String: Any] = [
+      "Major Version": 1, "Minor Version": 1, "Tracks": [String: Any](),
+      "Playlists": [
+        [
+          "Name": playlist.name, "Smart Criteria": playlist.criteria, "Smart Info": playlist.info,
+          "Playlist Items": [],
+        ] as [String: Any]
+      ],
+    ]
+    do {
+      try fm.createDirectory(
+        at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    } catch { throw BridgeError("backend_error") }
+    defer { try? fm.removeItem(at: staging) }
+    let data = try PropertyListSerialization.data(fromPropertyList: document, format: .xml, options: 0)
+    guard fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600])
+    else { throw BridgeError("backend_error") }
+    return try runner.run(
+      "importPlaylist",
+      parameters: [
+        MusicDescriptors.text(file.path), MusicDescriptors.text(playlist.name),
+        MusicDescriptors.text(parentID),
+      ])
+  }
+
+  private func validatedPlaylist(_ url: URL) throws -> (name: String, criteria: Data, info: Data) {
+    let limit = MusicLimits.maxPlaylistImportBytes
+    let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+    guard fd >= 0 else { throw BridgeError("resource_denied") }
+    let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+    var info = stat()
+    var format = PropertyListSerialization.PropertyListFormat.xml
+    guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
+      info.st_size > 0, info.st_size <= limit,
+      let data = try? file.read(upToCount: limit + 1), data.count <= limit,
+      let document = try? PropertyListSerialization.propertyList(from: data, format: &format)
+        as? [String: Any], format == .xml,
+      let tracks = document["Tracks"] as? [String: Any], tracks.isEmpty,
+      let playlists = document["Playlists"] as? [[String: Any]], playlists.count == 1,
+      let playlist = playlists.first,
+      let name = playlist["Name"] as? String, MusicLimits.isName(name),
+      let criteria = playlist["Smart Criteria"] as? Data,
+      let smartInfo = playlist["Smart Info"] as? Data,
+      playlist["Playlist Items"] == nil || (playlist["Playlist Items"] as? [Any])?.isEmpty == true
+    else { throw BridgeError("resource_denied") }
+    return (name, criteria, smartInfo)
   }
 
   static func imageFormat(_ data: Data) -> String? {

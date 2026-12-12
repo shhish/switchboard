@@ -16,6 +16,9 @@ from ..music import (
     PATH,
     PLAYLIST,
     SECONDS,
+    SMART_FIELDS,
+    SMART_MATCH,
+    SMART_OPERATORS,
     SNAPSHOT_TIMEOUT,
     TEXT,
     YEAR,
@@ -46,6 +49,7 @@ FILTERS = enum(
     "recently_played",
 )
 NAME = {**string(200), "pattern": r"^[^\x00]*\S[^\x00]*$"}
+SMART_RULE = record(field=enum(*SMART_FIELDS), operator=enum(*SMART_OPERATORS), value=string(255))
 STARS = {"type": "integer", "minimum": 0, "maximum": 5}
 TRACK_IDS = array(ID, 200, 1)
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 200}
@@ -106,6 +110,7 @@ TIMEOUTS = {
     "music_playlists": 65,
     "music_playlist_tracks": SNAPSHOT_TIMEOUT + 65,
     "music_playlist_create": 185,
+    "music_smart_playlist_create": METHODS["playlist_import"][0] + 5,
     "music_artwork_set": SNAPSHOT_TIMEOUT + 155,
 }
 
@@ -177,7 +182,9 @@ def register(registry):
                     "track_id",
                     "track_ids",
                     "playlist_id",
+                    "source_playlist_id",
                     "parent_id",
+                    "rules",
                 }
             ),
             memory=None,
@@ -338,14 +345,39 @@ def register(registry):
                 result["add_error"] = exc.result()["error"]
         return result
 
+    @declare(
+        "smart_playlist_create",
+        "Create Apple Music smart playlist",
+        "Live-updating Apple Music smart playlist creation. Use when tracks should match all "
+        "text rules by default or any with match=any, optionally inside a folder. "
+        "Requires music:write, Music Automation "
+        "access, a name of 1–200 characters and 1–10 rules with values of 1–255 characters. "
+        "Returns the created smart playlist.",
+        obj(
+            {
+                "name": NAME,
+                "parent_id": ID,
+                "match": enum(*SMART_MATCH),
+                "rules": array(SMART_RULE, 10, 1),
+            },
+            ("name", "rules"),
+        ),
+        METHODS["playlist_import"][1],
+        tier="write",
+        max_chars=10_000,
+    )
+    async def smart_playlist_create(core, client, args):
+        result = await core.backends.music.import_smart_playlist(**args)
+        return {"status": "ok", **result}
+
     for action, title, description in (
         (
             "add",
             "Add tracks to Apple Music playlist",
-            "Apple Music playlist additions. Use when appending tracks in the supplied order. "
-            "Requires "
-            "music:write, Music Automation access, a writable playlist ID and 1–200 distinct "
-            "track IDs. "
+            "Apple Music playlist additions. Use when appending tracks in order from the library "
+            "or a user or smart playlist via source_playlist_id, including playlist-only songs. "
+            "Requires music:write, Music Automation access, a writable playlist ID and 1–200 "
+            "distinct track IDs. "
             "Returns the number added and missing IDs. Existing occurrences may be repeated.",
         ),
         (
@@ -359,11 +391,17 @@ def register(registry):
         ),
     ):
         operation = f"playlist_{action}"
+        fields = {"playlist_id": ID, "track_ids": TRACK_IDS}
+        if action == "add":
+            fields["source_playlist_id"] = {
+                **ID,
+                "description": "Optional user or smart playlist to look up the track IDs in.",
+            }
         declare(
             operation,
             title,
             description,
-            obj({"playlist_id": ID, "track_ids": TRACK_IDS}, ("playlist_id", "track_ids")),
+            obj(fields, ("playlist_id", "track_ids")),
             METHODS[operation][1],
             tier="write",
             preflight=unique_tracks,

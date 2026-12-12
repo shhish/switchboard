@@ -4,6 +4,7 @@ import os
 import re
 import stat
 import tempfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
@@ -75,6 +76,28 @@ def validate_action(core, action, *, applying=False, helper_status=None, routine
             return core.oauth.approval_action(action)
         except OAuthError:
             invalid()
+    if kind == "approve_capability":
+        if set(action) != {"type", "approval_id"}:
+            invalid()
+        row = core.approvals.pending_record(action["approval_id"])
+        cap = core.registry.capabilities.get(row["capability"])
+        if cap is None or cap.tier != "approval" or cap.name == "approvals_confirm":
+            invalid()
+        detail = row["detail"] or []
+        expires = datetime.fromtimestamp(row["expires_at"], UTC).isoformat()
+        summary = [f"{row['client']} requests {cap.title}"]
+        summary.extend(f"{item['label']}: {item['value']}" for item in detail)
+        summary.append(f"Expires {expires}")
+        return {
+            **action,
+            "client": row["client"],
+            "capability": row["capability"],
+            "args_hash": row["args_hash"],
+            "summary": " · ".join(summary),
+            "title": cap.title,
+            "target": detail[0]["value"] if detail else "",
+            "destructive": cap.annotations["destructiveHint"],
+        }
     if kind == "run_as_root":
         from .elevate import validate_root
 
@@ -266,9 +289,42 @@ def replace_yaml(path, ask_id, original, data, validate):
         stage.unlink(missing_ok=True)
 
 
-async def apply_action(core, ask_id, action):
+async def apply_action(core, ask_id, action, *, client=None, approve=True):
     """Apply under the Board writer lock and return a safe saved receipt."""
     try:
+        if action["type"] == "approve_capability":
+            from .memory import CALL_CONTEXT
+
+            try:
+                validated = validate_action(
+                    core, {"type": action["type"], "approval_id": action["approval_id"]}
+                )
+                if validated != action:
+                    raise CapabilityError("approval_mismatch", "Approval request changed")
+                binding = (action["client"], action["capability"], action["args_hash"])
+                result = core.resolve(
+                    client,
+                    action["approval_id"],
+                    approve,
+                    CALL_CONTEXT.get(),
+                    slate_binding=binding,
+                )
+                code = result.get("error", {}).get("code")
+            except CapabilityError as exc:
+                code = exc.code
+            if code:
+                return {
+                    "result": "failed",
+                    "message": {
+                        "approval_expired": "Approval expired. Request a new one",
+                        "approval_invalid": "Approval is no longer pending or was already used",
+                        "approval_mismatch": "Approval request changed. Request a new one",
+                    }.get(code, "Could not verify the approval request"),
+                }
+            return {
+                "result": "applied",
+                "message": "Approved. The agent can now run it" if approve else "Approval denied",
+            }
         raw = {k: v for k, v in action.items() if k not in {"summary", "result", "message"}}
         if action["type"] == "approve_routine":
             from .domains.routines import ENABLE_ARGS, activate_version

@@ -61,9 +61,10 @@ IDs. Empty lists grant nothing. `deny_accessories` / `deny_scenes` always win;
 secure lists default empty and always require explicit IDs. Scope alone never
 grants a resource. Do not edit owner policy or provision tokens yourself.
 
-Show an `approval_required` result to the user. The owner resolves it with
-`sb approve` / `sb deny`, or a policy-trusted harness uses `approvals_confirm`
-after collecting actual human confirmation. Retry with identical original args
+Show an `approval_required` result to the user. With Slate configured, the owner
+can answer under **Needs you** in the Server app. With `ask_id` and `board:read`,
+use `board_ask_wait`. The owner CLI and policy-trusted `approvals_confirm` after
+actual human confirmation are also supported. After approval, retry identical args
 plus the returned `approval_id`; expiry, changed args and reuse are rejected.
 A failed handler consumes its grant. Dismissal, timeout and silence grant nothing.
 

@@ -9,12 +9,13 @@ from pathlib import Path
 
 import pytest
 
+from switchboard.errors import CapabilityError
 from switchboard.routines.evaluate import HomeIndex
 from switchboard.routines.language import parse, routine_steps
 from switchboard.routines.learner import LearningAnalysis
 from switchboard.routines.model import parse_model
 
-from .test_home_learning import journal
+from .test_home_learning import journal, observe
 from .test_house import MODEL, activate_model, advance, char, sensor, service, set_variable
 from .test_house import home as home
 from .test_house import house as house
@@ -46,6 +47,242 @@ def frame(cid, value, **extra):
         "value": value,
         **extra,
     }
+
+
+PERSON_HOME = """
+person_home:
+  grace: 10m
+  sources: [{state: States/Home Presence}, {manual_actions: true}]
+"""
+
+
+async def run_routine(core, name, steps):
+    await activate(core, f"routine: {name}\ntriggers: [manual]\nsteps:\n{steps}")
+    run = (await core.call("claude", "routines_run", {"routine": name}))["run_id"]
+    await until(lambda: core.routines.store.run(run)["finished_at"] is not None)
+    return run
+
+
+@pytest.mark.parametrize(
+    ("routine", "room", "first", "second", "delay", "via"),
+    [
+        ("home.office_lights", "Office", "Office Lamp", "Shelf Lamp", 10, "outside"),
+        ("home.kitchen_lights", "Kitchen", "Sink Bulb 1", "Sink Bulb 2", 30, None),
+    ],
+)
+async def test_delayed_power_reports_from_both_routine_targets(
+    house, routine, room, first, second, delay, via
+):
+    core, relay, clock = house
+    engine = core.routines
+    relay.rows.extend([light("first", first, room), light("second", second, room)])
+    relay.states.append({"id": "home-presence", "name": "Home Presence", "on": False})
+    await engine.refresh_index()
+    await activate_model(core, MODEL + PERSON_HOME)
+    await advance(core, clock, 601)
+    assert engine.house.value("person_home") == "away"
+    run = await run_routine(
+        core,
+        routine,
+        f"""  - home.set: {{device: "{room}/{first}", on: true, brightness: 20}}
+  - home.set: {{device: "{room}/{second}", on: true, brightness: 20}}
+""",
+    )
+    assert engine.store.run(run)["status"] == "succeeded"
+    clock.advance(1)
+    await observe(
+        core,
+        relay,
+        "first-on",
+        True,
+        via="homerelay",
+        by="switchboard-control",
+        cause=f"routine:{run}",
+    )
+    clock.advance(delay - 1)
+    await observe(core, relay, "second-on", True, via=via, origin="poll")
+    rows = (await journal(core, kinds=["device", "override"]))["entries"]
+    assert [(row["kind"], row["accessory_id"], row["actor"]) for row in rows] == [
+        ("device", "second", f"routine:{routine}"),
+        ("device", "first", f"routine:{routine}"),
+    ]
+    assert rows[0]["attribution"] == "inferred"
+    assert rows[0]["run"] == run
+    assert engine.house.records["person_home"]["arrival"] is None
+
+
+async def test_evening_colour_then_delayed_power_preserves_adaptive_follow(scene_home, monkeypatch):
+    core, relay, clock = scene_home
+    engine = core.routines
+    relay.states.append({"id": "home-presence", "name": "Home Presence", "on": False})
+    await engine.refresh_index()
+    await activate_scene_model(core, SCENE_MODEL + PERSON_HOME)
+    await advance(core, clock, 601)
+    # Hold the write notifications so the first observations can be delayed polls.
+    update = relay.update
+    monkeypatch.setattr(relay, "update", lambda *_args, **_kwargs: None)
+    run = await run_routine(
+        core,
+        "home.evening_scene",
+        """  - home.set: {device: Hall/Ceiling, colorTemperature: 300}
+  - scene.run: {scene: evening}
+""",
+    )
+    assert engine.store.run(run)["status"] == "succeeded"
+    assert [cid for _, cid, _, _ in relay.writes].index("c-temp") < [
+        cid for _, cid, _, _ in relay.writes
+    ].index("c-on")
+    active = engine.scene_engine.active["Home", "Hall"]
+    clock.advance(23)
+    seq = relay.seq
+    update("c-temp", 300, via="outside", origin="poll")
+    update("c-on", True, via="outside", origin="poll")
+    await until(lambda: int(engine.pending_seq or 0) >= seq + 2)
+    rows = (await journal(core, kinds=["device", "override"]))["entries"]
+    assert [(row["characteristic"], row["actor"], row["attribution"]) for row in rows] == [
+        ("on", "routine:home.evening_scene", "inferred"),
+        ("colorTemperature", "routine:home.evening_scene", "inferred"),
+    ]
+    assert engine.scene_engine.active["Home", "Hall"] is active
+    assert "light-1" not in engine.scene_engine.manual_until
+    assert engine.house.records["person_home"]["arrival"] is None
+
+
+async def test_different_target_is_manual_and_exact_match_can_only_be_used_once(house, monkeypatch):
+    core, relay, clock = house
+    await activate_model(core)
+    request = core.backends.request
+
+    async def stale_receipt(backend, path, **kwargs):
+        reply = await request(backend, path, **kwargs)
+        if path == "/characteristics/sink-bri" and kwargs.get("method") == "PUT":
+            return {**reply, "value": 60}
+        return reply
+
+    monkeypatch.setattr(core.backends, "request", stale_receipt)
+    run = await run_routine(
+        core, "test.brightness", "  - home.set: {device: Kitchen/Sink bulb, brightness: 20}\n"
+    )
+    for value in (20, 60, 70, 20):
+        clock.advance(10)
+        await observe(core, relay, "sink-bri", value, origin="poll")
+    rows = (await journal(core, kinds=["device"]))["entries"]
+    assert [(row["to"], row["actor"], row.get("attribution")) for row in rows] == [
+        (20, "outside", None),
+        (70, "outside", None),
+        (60, "outside", None),
+        (20, "routine:test.brightness", "inferred"),
+    ]
+    assert rows[3]["run"] == run
+    overrides = (await journal(core, kinds=["override"]))["entries"]
+    assert [row["to"] for row in overrides] == [70, 60]
+
+
+async def test_automation_off_invalidates_pending_on_and_person_fires_returned(house):
+    core, relay, clock = house
+    engine = core.routines
+    relay.states.append({"id": "home-presence", "name": "Home Presence", "on": False})
+    await engine.refresh_index()
+    await activate_model(core, MODEL + PERSON_HOME)
+    await activate(
+        core,
+        """routine: test.returned
+triggers: [{event: returned}]
+steps: [{state.set: {state: Home Presence, on: true}}]
+""",
+    )
+    await advance(core, clock, 601)
+    assert engine.house.value("person_home") == "away"
+    run = await run_routine(
+        core, "test.power", "  - home.set: {device: Kitchen/Sink bulb, on: true}\n"
+    )
+    assert engine.store.run(run)["status"] == "succeeded"
+
+    clock.advance(15)
+    await observe(core, relay, "sink-on", False, via="automation", origin="poll")
+    assert engine.house.records["person_home"]["arrival"] is None
+    clock.advance(10)
+    await observe(core, relay, "sink-on", True, origin="poll")
+
+    row = (await journal(core, kinds=["device"]))["entries"][0]
+    assert row["actor"] == "outside"
+    assert engine.house.records["person_home"]["arrival"] == clock()
+    await until(lambda: relay.states[-1]["on"])
+    assert engine.store.runs("test.returned")[0]["trigger"]["event"] == "returned"
+
+
+async def test_tagged_report_before_receipt_leaves_no_pending_match(house, monkeypatch):
+    core, relay, clock = house
+    engine = core.routines
+    request = core.backends.request
+
+    async def report_before_receipt(backend, path, **kwargs):
+        reply = await request(backend, path, **kwargs)
+        if path == "/accessories/k-sink" and kwargs.get("method") == "POST":
+            await observe(
+                core,
+                relay,
+                "sink-on",
+                True,
+                via="homerelay",
+                origin="write",
+                cause=relay.writes[-1][3],
+            )
+        return reply
+
+    monkeypatch.setattr(core.backends, "request", report_before_receipt)
+    run = await run_routine(
+        core, "test.power", "  - home.set: {device: Kitchen/Sink bulb, on: true}\n"
+    )
+    assert engine.store.run(run)["status"] == "succeeded"
+    assert engine.index.chars["sink-on"]["value"] is True
+    # Refresh against the fake's stale snapshot without sending an off event.
+    await engine.refresh_index()
+    clock.advance(25)
+    await observe(core, relay, "sink-on", True, via="outside", origin="poll")
+    row = (await journal(core, kinds=["device"]))["entries"][0]
+    assert row["actor"] == "outside"
+
+
+@pytest.mark.parametrize("delay", [60, 61])
+async def test_own_write_window(house, delay):
+    core, relay, clock = house
+    await run_routine(core, "test.power", "  - home.set: {device: Kitchen/Sink bulb, on: true}\n")
+    clock.advance(delay)
+    await observe(core, relay, "sink-on", True, via="outside")
+    row = (await journal(core, kinds=["device"]))["entries"][0]
+    assert row["actor"] == ("routine:test.power" if delay == 60 else "outside")
+
+
+@pytest.mark.parametrize("invalid_receipt", [False, True])
+async def test_unsuccessful_power_write_cannot_claim_manual_event(
+    house, monkeypatch, invalid_receipt
+):
+    core, relay, clock = house
+    request = core.backends.request
+
+    async def reject(backend, path, **kwargs):
+        if path == "/accessories/k-sink" and kwargs.get("method") == "POST":
+            if invalid_receipt:
+                return {"id": "another-accessory"}
+            raise CapabilityError("backend_error", "HomeRelay rejected the write")
+        return await request(backend, path, **kwargs)
+
+    monkeypatch.setattr(core.backends, "request", reject)
+    run = await run_routine(
+        core,
+        "test.power",
+        """  - home.set: {device: Kitchen/Main light, on: true}
+  - home.set: {device: Kitchen/Sink bulb, on: true}
+""",
+    )
+    assert core.routines.store.run(run)["status"] == "failed"
+    clock.advance(25)
+    await observe(core, relay, "sink-on", True, via="outside")
+    rows = (await journal(core, kinds=["device", "override"]))["entries"]
+    assert [row["kind"] for row in rows] == ["override", "device"]
+    assert rows[1]["actor"] == "outside"
+    assert "attribution" not in rows[1]
 
 
 async def test_scene_colour_echo_does_not_stop_evening_fade_or_latch_presence(
@@ -442,17 +679,13 @@ def test_archive_watermark_keeps_latest_accepted_live_report():
     assert index.chars["motion"]["report_ms"] == 7000050
 
 
-@pytest.fixture(params=["fixture", "live"])
-def plan_sources(request):
-    if request.param == "fixture":
-        sources = (PLAN_FIXTURES / "live-routine-plans.yaml").read_text().split("\n---\n")
-    else:
-        live_config = request.getfixturevalue("live_config")
-        sources = [
-            (live_config / "house.model.yaml").read_text(),
-            *(path.read_text() for path in sorted((live_config / "routines").glob("*.yaml"))),
-        ]
-    baseline = json.loads((PLAN_FIXTURES / "live-routine-plans.json").read_text())[request.param]
+@pytest.fixture
+def plan_sources():
+    # Only the de-identified fixture is pinned. The owner's live routine files change on
+    # purpose (new workflows, tuned delays), so pinning their hashes here would block every
+    # Switchboard deploy after an ordinary house edit.
+    sources = (PLAN_FIXTURES / "live-routine-plans.yaml").read_text().split("\n---\n")
+    baseline = json.loads((PLAN_FIXTURES / "live-routine-plans.json").read_text())["fixture"]
     return sources, baseline
 
 
