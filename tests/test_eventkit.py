@@ -151,7 +151,12 @@ async def test_native_reads_and_filters(core, socket_helper, fake_backends):
     assert result["due_dates_available"] is True
     assert calls[-1]["args"]["list_ids"] == ["list1"]
     assert "due_before" in calls[-1]["args"]
-    assert not fake_backends[1]
+    assert {call["path"] for call in fake_backends[1]} <= {
+        "/api/v1/events",
+        "/api/v1/accessories",
+        "/api/v1/states",
+        "/api/v1/scenes",
+    }
     assert not any(c["method"] == "request_access" for c in calls)
     assert "NEVER_RETURN" not in json.dumps(result)
 

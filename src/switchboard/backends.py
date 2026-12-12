@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 from yarl import URL
@@ -14,6 +15,7 @@ from .eventkit import EventKit
 from .execution import ROUTINE_CAUSE
 from .gitea import Gitea
 from .media_compress import MediaCompress
+from .music import Music
 from .notes import Notes
 from .nws import NWS
 from .things import Things
@@ -36,6 +38,7 @@ class Backends:
         self.media_compress = MediaCompress(config)
         self.things = Things(config)
         self.apple_notes = AppleNotes(config)
+        self.music = Music(config)
         self.notes = Notes(config)
         self.weather = NWS(config)
         self.gitea = Gitea(self)
@@ -123,7 +126,18 @@ class Backends:
             ) as response:
                 if response.status >= 300:
                     code = "backend_ambiguous" if response.status == 409 else "backend_error"
+                    if name == "home" and path.startswith("/scenes/") and response.status == 403:
+                        try:
+                            body = json.loads(await response.content.read(8192))
+                            if body["error"]["code"] == "scene_protected":
+                                raise CapabilityError(
+                                    "scene_protected", "Apple Home protects this scene"
+                                )
+                        except (ValueError, TypeError, KeyError):
+                            pass
                     raise CapabilityError(code, f"{name}: HTTP {response.status}; run sb doctor")
+                if name == "home" and method == "DELETE" and response.status == 204:
+                    return None
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     body.extend(chunk)
@@ -153,6 +167,30 @@ class Backends:
     async def get(self, name, path="", **kwargs):
         return await self.request(name, path, **kwargs)
 
+    async def home_scenes(self):
+        rows = await self.get("home", "/scenes", params={"detail": "true"})
+        if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+            raise CapabilityError("backend_invalid", "home: invalid scene listing")
+        return rows
+
+    async def home_put_scene(self, ref, actions, *, home=None, create=True):
+        return await self.request(
+            "home",
+            "/scenes/" + self.scene_path(ref),
+            method="PUT",
+            params={"home": home} if home else None,
+            payload={"actions": actions, "create": create},
+        )
+
+    async def home_delete_scene(self, identifier):
+        await self.request("home", "/scenes/" + self.scene_path(identifier), method="DELETE")
+
+    @staticmethod
+    def scene_path(ref):
+        if not ref or ref in {".", ".."}:
+            raise CapabilityError("invalid_arguments", "Use a scene label or stable scene ID")
+        return quote(ref, safe="")
+
     async def probe(self, name):
         if name == "gitea":
             return await self.gitea.probe()
@@ -162,6 +200,8 @@ class Backends:
             return await self.eventkit.probe()
         if name == "apple_notes":
             return await self.apple_notes.probe()
+        if name == "music":
+            return await self.music.probe()
         if name == "things":
             return await self.things.probe()
         if name == "notes":

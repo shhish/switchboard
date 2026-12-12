@@ -143,6 +143,9 @@ async def test_ntfy_https_plaintext_headers_and_no_redirects(config, tls):
                 assert delivery.status()["channels"]["ntfy"]["last_failure_at"] == 200
                 assert delivery.status()["channels"]["ntfy"]["last_success_at"] == 260
                 assert "topic-secret" not in json.dumps(delivery.status())
+                for tier, priority in (("urgent", "high"), ("normal", "default")):
+                    await delivery.send("ntfy", {**payload, "kind": "routine", "tier": tier})
+                    assert received[-1][0]["Priority"] == priority
             finally:
                 storage.close()
 

@@ -22,6 +22,10 @@ class Storage:
                 issue_id INTEGER PRIMARY KEY, card TEXT NOT NULL,
                 claimed_by TEXT, last_actor TEXT, last_note TEXT, last_at TEXT
             );
+            CREATE TABLE IF NOT EXISTS board_card_shapes (
+                issue_id INTEGER PRIMARY KEY, summary TEXT,
+                steps TEXT NOT NULL DEFAULT '[]', links TEXT NOT NULL DEFAULT '[]'
+            );
             CREATE TABLE IF NOT EXISTS board_asks (
                 ask_id TEXT PRIMARY KEY, issue_id INTEGER NOT NULL, card TEXT NOT NULL,
                 asker TEXT NOT NULL, kind TEXT NOT NULL, spec TEXT NOT NULL,
@@ -82,6 +86,7 @@ class Storage:
                 dedupe_key TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL, next_attempt_at REAL NOT NULL,
                 delivered_at REAL, failed_at REAL, superseded_at REAL, last_error_code TEXT,
+                sending_at REAL,
                 UNIQUE(channel, dedupe_key)
             );
             CREATE INDEX IF NOT EXISTS alert_outbox_due ON alert_outbox(next_attempt_at)
@@ -198,6 +203,9 @@ class Storage:
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(alert_outbox)")}
         if "superseded_at" not in columns:
             self.db.execute("ALTER TABLE alert_outbox ADD COLUMN superseded_at REAL")
+            self.db.commit()
+        if "sending_at" not in columns:
+            self.db.execute("ALTER TABLE alert_outbox ADD COLUMN sending_at REAL")
             self.db.commit()
 
         columns = {row["name"] for row in self.db.execute("PRAGMA table_info(monitor_silence)")}

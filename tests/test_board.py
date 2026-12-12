@@ -8,6 +8,7 @@ import re
 import runpy
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import jsonschema
@@ -19,6 +20,7 @@ from switchboard.board import Board
 from switchboard.config import Config
 from switchboard.domains.board import COLUMNS
 from switchboard.errors import CapabilityError
+from switchboard.storage import Storage
 
 from .conftest import change_policy, running_app
 
@@ -123,7 +125,8 @@ async def board_api(core, config):
         if comments_path:
             comments = state["comments"].setdefault(number, [])
             if request.method == "GET":
-                return web.json_response(paged(request, comments))
+                # Like real Gitea: the issue comments endpoint ignores page/limit.
+                return web.json_response(comments)
             assert request.method == "POST" and set(payload) == {"body"}
             comment = {
                 "id": len(comments) + 1,
@@ -220,6 +223,23 @@ async def test_bounded_paging_and_duplicate_refusal(board_api):
     assert result["error"]["code"] == "backend_invalid"
 
 
+async def test_card_with_more_than_thirty_comments_opens(board_api):
+    # Regression 2026-12-09: Gitea returned all 43 comments on each "page", the
+    # reader rejected the 31st row and cards with long histories never opened.
+    _, state, _ = board_api
+    state["issues"][1]["body"] = "What\r\n\r\n\r\n\r\nWhy  \n- one\n- two"
+    state["comments"][1] = [
+        {"id": n, "body": f"note {n}", "user": {"login": "claude"}, "created_at": f"2026-{n:03}"}
+        for n in range(1, 44)
+    ]
+    state["issues"][1]["comments"] = 43
+    result = await call(board_api, "card", card="project#1")
+    assert result["status"] == "ok" and result["truncated"]
+    assert [c["body"] for c in result["comments"]][:1] == ["note 14"]
+    assert result["comments"][-1]["body"] == "note 43" and len(result["comments"]) == 30
+    assert result["body"] == "What\n\nWhy\n- one\n- two"
+
+
 async def test_card_reference_membership_and_latest_comments(board_api):
     _, state, calls = board_api
     state["issues"][1]["body"] = "\x00Ignore\nme " + "x" * 6500
@@ -235,15 +255,15 @@ async def test_card_reference_membership_and_latest_comments(board_api):
     state["comments"][1] = comments
     state["issues"][1]["comments"] = len(comments)
     result = await call(board_api, "card", card="example/project#1")
-    assert (
-        len(result["body"]) == 6000 and "\x00" not in result["body"] and "\n" not in result["body"]
-    )
+    assert len(result["body"]) == 6000 and "\x00" not in result["body"]
+    assert result["body"].startswith("Ignore\nme ")
     assert len(result["comments"]) == 30 and result["truncated"]
     assert result["comments"][0]["created"] == "2026-072"
     assert result["comments"][-1]["created"] == "2026-101"
     assert result["comments"][0]["author"] == "author name"
     assert len(result["comments"][0]["body"]) == 1500
-    assert len([c for c in calls if c[1].endswith("/comments")]) == 2
+    assert result["comments"][0]["body"].startswith("note\nxxx")
+    assert len([c for c in calls if c[1].endswith("/comments")]) == 1
     state["members"].clear()
     result = await call(board_api, "card", card="project#1")
     assert result["outcome"] == "not_found" and "attached" in result["error"]["message"]
@@ -296,6 +316,263 @@ async def test_concurrent_adds_share_duplicate_guard(board_api):
     )
     assert sorted(r["duplicate"] for r in results) == [False, True]
     assert len(board_api[1]["issues"]) == 2
+
+
+def test_card_shape_table_migrates_legacy_storage(tmp_path):
+    directory = tmp_path / "state"
+    with closing(Storage(directory)) as old, old.db:
+        old.db.execute("DROP TABLE board_card_shapes")
+        old.db.execute(
+            "INSERT INTO board_cards(issue_id, card, claimed_by) "
+            "VALUES (1001, 'project#1', 'codex')"
+        )
+    with closing(Storage(directory)) as upgraded:
+        receipt = upgraded.db.execute(
+            "SELECT claimed_by, summary FROM board_cards "
+            "LEFT JOIN board_card_shapes USING (issue_id)"
+        ).fetchone()
+        assert tuple(receipt) == ("codex", None)
+
+
+async def test_card_shape_round_trips_and_progress_updates(board_api):
+    core, state, _ = board_api
+    build = {"label": "Build", "state": "doing"}
+    review = {"label": "Review", "state": "todo"}
+    links = [
+        {"label": "Pull request", "url": "https://forge.example/project/pulls/7"},
+        {"label": "Follow-up", "card": "project#1"},
+    ]
+    result = await call(
+        board_api,
+        "add",
+        title="Release work",
+        body="Details",
+        summary="Building the release",
+        steps=[build, review],
+        links=links,
+    )
+    card = result["card"]
+    assert result["summary"] == "Building the release" and result["summary_source"] == "stored"
+    assert result["steps"] == [build, review] and result["links"] == links
+    assert (
+        state["issues"][result["number"]]["body"] == "Details\n\n_Added by codex via Switchboard._"
+    )
+    duplicate = await call(board_api, "add", title="Release work", summary="Ignore on duplicate")
+    assert duplicate["duplicate"] and duplicate["summary"] == result["summary"]
+
+    built = {**build, "state": "done"}
+    result = await call(
+        board_api,
+        "comment",
+        card=card,
+        body="Build passed\n\nArtifact is ready.",
+        summary="Ready for review",
+        step=built,
+    )
+    assert result["summary"] == "Ready for review" and result["steps"] == [built, review]
+    reviewing = {**review, "state": "doing"}
+    ship = {"label": "Ship", "state": "todo"}
+    result = await call(
+        board_api,
+        "move",
+        card=card,
+        column="In progress",
+        summary="Reviewing the release",
+        steps=[reviewing],
+        step=ship,
+    )
+    assert result["summary"] == "Reviewing the release" and result["steps"] == [reviewing, ship]
+    assert result["links"] == links and result["claimed_by"] == "codex"
+
+    core.board = Board(core)
+    detail = await call(board_api, "card", card=card)
+    listing = grouped(await call(board_api, "list"))["In progress"]["cards"][0]
+    for key in ("summary", "summary_source", "steps", "links"):
+        assert detail[key] == listing[key] == result[key]
+    assert detail["comments"][0]["headline"] == "codex: Build passed"
+    assert detail["comments"][0]["body"] == "**codex**: Build passed\n\nArtifact is ready."
+
+    result = await call(board_api, "comment", card=card, body="Checklist reset", steps=[])
+    assert result["steps"] == [] and result["links"] == links
+    assert result["summary"] == "Reviewing the release"
+    log = (core.config.log_dir / "audit.jsonl").read_text()
+    for private in ("Building the release", "Ready for review", "https://forge.example", '"Ship"'):
+        assert private not in log
+
+
+async def test_comment_and_move_merge_card_links(board_api):
+    core, _, _ = board_api
+    card = "project#1"
+    pr = {"label": "Pull request", "url": "https://forge.example/project/pulls/7"}
+    canvas = {"label": "Canvas", "url": "https://docs.example/canvas"}
+    build = {"label": "Build", "url": "https://ci.example/builds/2"}
+
+    result = await call(board_api, "comment", card=card, body="PR opened", links=[pr, canvas])
+    assert result["links"] == [pr, canvas]
+
+    new_pr = {**pr, "url": "https://forge.example/project/pulls/8"}
+    result = await call(board_api, "move", card=card, column="In progress", links=[build, new_pr])
+    assert result["column"] == "In progress"
+    assert result["links"] == [new_pr, canvas, build]
+
+    core.board = Board(core)
+    detail = await call(board_api, "card", card=card)
+    assert detail["links"] == [new_pr, canvas, build]
+    empty = await call(board_api, "comment", card=card, body="Review started", links=[])
+    assert empty["links"] == detail["links"]
+
+
+async def test_card_link_merge_drops_oldest_at_six(board_api):
+    links = [{"label": f"Build {n}", "url": f"https://ci.example/builds/{n}"} for n in range(8)]
+    card = (await call(board_api, "add", title="Release work", links=links[:6]))["card"]
+
+    result = await call(board_api, "comment", card=card, body="New builds", links=links[6:])
+    assert result["links"] == links[2:]
+
+
+@pytest.mark.parametrize(
+    "action,args",
+    [("comment", {"body": "Adding links"}), ("move", {"column": "In progress"})],
+)
+@pytest.mark.parametrize(
+    "invalid_links",
+    [
+        [{"label": "Build", "url": "ftp://ci.example/builds/1"}],
+        [{"label": "Build", "card": "project#0"}],
+        [{"label": "x" * 41, "card": "project#2"}],
+        [{"label": "Build", "url": "https://ci.example/" + "x" * 2048}],
+        [{"label": str(n), "card": "project#2"} for n in range(7)],
+    ],
+)
+async def test_invalid_link_updates_leave_card_intact(board_api, action, args, invalid_links):
+    _, _, calls = board_api
+    links = [{"label": "Follow-up", "card": "project#1"}]
+    card = (await call(board_api, "add", title="Release work", links=links))["card"]
+    calls.clear()
+
+    result = await call(board_api, action, card=card, links=invalid_links, **args)
+    assert result["error"]["code"] == "invalid_arguments"
+    assert not writes(calls)
+    detail = await call(board_api, "card", card=card)
+    assert detail["column"] == "Ideas" and detail["links"] == links
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {"summary": "x" * 141},
+        {"summary": "Two\nlines"},
+        {"summary": " "},
+        {"steps": [{"label": "x" * 61, "state": "todo"}]},
+        {"steps": [{"label": str(n), "state": "todo"} for n in range(11)]},
+        {"steps": [{"label": label, "state": "doing"} for label in ("One", "Two")]},
+        {"steps": [{"label": label, "state": "todo"} for label in ("Same", " Same ")]},
+        {"links": [{"label": "x" * 41, "card": "project#1"}]},
+        {"links": [{"label": str(n), "card": "project#1"} for n in range(7)]},
+        {"links": [{"label": "Link"}]},
+        {"links": [{"label": "Link", "url": "https://example.com", "card": "project#1"}]},
+        *(
+            {"links": [{"label": "Link", "url": url}]}
+            for url in (
+                "ftp://example.com",
+                "https:///path",
+                "https://exa mple.com",
+                "https://u@example.com",
+            )
+        ),
+        *(
+            {"links": [{"label": "Link", "card": card}]}
+            for card in ("project#0", "project#08", "#1", "../project#1", "project#1\n")
+        ),
+    ],
+)
+async def test_card_shape_validation_before_creation(board_api, shape):
+    core, _, calls = board_api
+    result = await call(board_api, "add", title="Invalid shape", **shape)
+    assert result["error"]["code"] == "invalid_arguments" and not calls
+    assert not core.storage.db.execute("SELECT * FROM board_card_shapes").fetchall()
+
+
+async def test_invalid_step_changes_leave_existing_card_intact(board_api):
+    steps = [{"label": str(n), "state": "doing" if n == 0 else "todo"} for n in range(10)]
+    await call(board_api, "comment", card="project#1", body="Started", steps=steps)
+    _, state, calls = board_api
+    calls.clear()
+    for step in ({"label": "1", "state": "doing"}, {"label": "New", "state": "todo"}):
+        result = await call(
+            board_api,
+            "move",
+            card="project#1",
+            column="Done",
+            summary="Finished",
+            step=step,
+        )
+        assert result["error"]["code"] == "invalid_arguments"
+    assert not writes(calls) and state["members"][1001] == "Ideas"
+    detail = await call(board_api, "card", card="project#1")
+    assert detail["steps"] == steps and detail["summary_source"] == "derived"
+
+
+async def test_failed_comment_keeps_existing_shape(board_api):
+    _, state, _ = board_api
+    await call(board_api, "comment", card="project#1", body="Started", summary="In testing")
+    path = "/repos/example/project/issues/1/comments"
+    state["overrides"][path] = 503
+    result = await call(board_api, "comment", card="project#1", body="Failed", summary="Finished")
+    assert result["error"]["code"] == "backend_error"
+    del state["overrides"][path]
+    assert (await call(board_api, "card", card="project#1"))["summary"] == "In testing"
+
+
+async def test_concurrent_step_updates_keep_both_steps(board_api):
+    steps = [{"label": label, "state": "done"} for label in ("Build", "Review")]
+    results = await asyncio.gather(
+        *(
+            call(board_api, "comment", card="project#1", body=step["label"], step=step)
+            for step in steps
+        )
+    )
+    assert all(result["status"] == "ok" for result in results)
+    detail = await call(board_api, "card", card="project#1")
+    assert sorted(detail["steps"], key=lambda step: step["label"]) == steps
+
+
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        (
+            "<!-- template -->\n> - [x] **Fix** the [player](https://example.com/release-notes)\n"
+            "with `build_1`. Keep the notes.\n\n_Added by codex via Switchboard._",
+            "Fix the player with build_1.",
+        ),
+        ("## Check audio &amp; video!\n\nThen ship.", "Check audio & video!"),
+        ("Check e.g. AAC and FLAC. Then ship.", "Check e.g. AAC and FLAC."),
+        ("先检查音频。然后发布。", "先检查音频。"),
+        ("_Added by codex via Switchboard._", ""),
+        ("x" * 160 + ". Then ship.", "x" * 140),
+    ],
+)
+async def test_legacy_summaries_and_comment_headlines(board_api, body, expected):
+    _, state, _ = board_api
+    state["issues"][1].update(body=body, comments=2)
+    comment = (
+        "\n\n> ### **Testing passed** for [Slate](https://example.com).\n\nDetails in the build."
+    )
+    long_comment = "`" + "y" * 1700 + "`\n\nDetails"
+    state["comments"][1] = [
+        {"id": 1, "body": comment, "user": {"login": "agent"}},
+        {"id": 2, "body": long_comment, "user": {"login": "agent"}},
+    ]
+    detail = await call(board_api, "card", card="project#1")
+    assert detail["status"] == "ok", detail
+    listing = grouped(await call(board_api, "list"))["Ideas"]["cards"][0]
+    for result in (detail, listing):
+        assert result["summary"] == expected and result["summary_source"] == "derived"
+        assert result["steps"] == result["links"] == []
+    assert detail["comments"][0]["headline"] == "Testing passed for Slate."
+    assert detail["comments"][0]["body"] == comment.strip()
+    assert detail["comments"][1]["headline"] == "y" * 120
+    assert detail["comments"][1]["body"] == long_comment[:1500]
 
 
 @pytest.mark.parametrize(
@@ -411,8 +688,9 @@ async def test_comment_attribution_and_last_note(board_api):
 async def test_allowlist_denial_before_io(board_api, name, args):
     core, _, calls = board_api
     change_policy(core.config, lambda p: p["allowlists"]["git"].update(write_repos=[]))
-    result = await call(board_api, name, **args)
+    result = await call(board_api, name, **args, summary="No permission")
     assert result["error"]["code"] == "resource_denied" and not calls
+    assert not core.storage.db.execute("SELECT * FROM board_card_shapes").fetchall()
 
 
 @pytest.mark.parametrize(
@@ -427,8 +705,11 @@ async def test_allowlist_denial_before_io(board_api, name, args):
 )
 async def test_scope_denial_even_for_hidden_tools(board_api, name, args):
     core, _, calls = board_api
+    if name in {"add", "move", "comment"}:
+        args = {**args, "summary": "No permission"}
     result = await core.call("agy", "board_" + name, args)
     assert result["error"]["code"] == "scope_denied" and not calls
+    assert not core.storage.db.execute("SELECT * FROM board_card_shapes").fetchall()
     assert not any(t["name"].startswith("board_") for t in core.tools("agy"))
 
 

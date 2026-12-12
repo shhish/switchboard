@@ -1,0 +1,515 @@
+# De-identified fixtures for all 16 live routine plans and the house model.
+model: house.model
+variables:
+  time_of_day:
+    label: Time of day
+    type: period
+    values: [Morning, Afternoon, Evening, Night]
+    schedule:
+      - value: Morning
+        start: {sun: sunrise, earliest: "06:45"}
+      - value: Afternoon
+        start: {at: "12:30"}
+      - value: Evening
+        start: {dark: {below: 6, cloudy_below: 11}, earliest: "16:30", latest: {sun: sunset, offset: 20m}}
+      - value: Night
+        start: {at: "21:30"}
+        days: [sun, mon, tue, wed, thu]
+      - value: Night
+        start: {at: "22:45"}
+        days: [fri, sat]
+
+  house_mode:
+    label: House mode
+    type: choice
+    values: [Home, Away, Sleep, Vacation]
+    default: Home
+  guests: {label: Guests, type: switch, default: false}
+  maintenance: {label: Maintenance, type: switch, default: false}
+
+  night_brightness: {label: Night brightness, type: setting, unit: percent, value: 20}
+  back_lamp_brightness: {label: Back lamps, type: setting, unit: percent, value: 40}
+  back_lamp_tv_brightness: {label: Back lamps while the TV plays, type: setting, unit: percent, value: 1}
+  kitchen_off_delay: {label: Kitchen off delay, type: setting, unit: duration, value: 2m30s, min: 30s, max: 30m}
+  bedroom_bathroom_off_delay: {label: South Room bathroom off delay, type: setting, unit: duration, value: 8m, min: 30s, max: 30m}
+  closet_off_delay: {label: Closet off delay, type: setting, unit: duration, value: 2m30s, min: 30s, max: 30m}
+  foyer_off_delay: {label: Foyer off delay, type: setting, unit: duration, value: 2m30s, min: 30s, max: 30m}
+  hallway_off_delay: {label: Fixture Corridor off delay, type: setting, unit: duration, value: 4m, min: 30s, max: 30m}
+  office_off_delay: {label: Studio off delay, type: setting, unit: duration, value: 5m, min: 30s, max: 60m}
+  office_bathroom_off_delay: {label: Studio bathroom off delay, type: setting, unit: duration, value: 8m, min: 30s, max: 30m}
+  living_room_off_delay: {label: Common room empty after, type: setting, unit: duration, value: 10m, min: 1m, max: 60m}
+  server_room_off_delay: {label: Server room off delay, type: setting, unit: duration, value: 30m, min: 1m, max: 4h}
+
+  kitchen_occupied:
+    label: Kitchen
+    type: occupancy
+    sensors: [Kitchen/Kitchen Detector]
+    hold: {var: kitchen_off_delay}
+  bedroom_bathroom_occupied:
+    label: South Room bathroom
+    type: occupancy
+    sensors: [South Room/Bath Detector]
+    hold: {var: bedroom_bathroom_off_delay}
+  closet_occupied:
+    label: South Room closet
+    type: occupancy
+    sensors: [South Room/Storage Detector]
+    hold: {var: closet_off_delay}
+  foyer_occupied:
+    label: Foyer
+    type: occupancy
+    sensors: [Common Room/Entry Motion]
+    hold: {var: foyer_off_delay}
+  hallway_occupied:
+    label: Fixture Corridor
+    type: occupancy
+    sensors: [Common Room/North Thermostat]
+    hold: {var: hallway_off_delay}
+  office_occupied:
+    label: Studio
+    type: occupancy
+    sensors: [Studio/Studio Thermometer]
+    hold: {var: office_off_delay}
+  office_bathroom_occupied:
+    label: Studio bathroom
+    type: occupancy
+    sensors: [Studio/Studio Bath Detector]
+    hold: {var: office_bathroom_off_delay}
+  living_room_occupied:
+    label: Common room
+    type: occupancy
+    sensors: [Common Room/Indoor Motion Detector]
+    hold: {var: living_room_off_delay}
+  server_room_occupied:
+    label: Server room
+    type: occupancy
+    sensors: [Utility Room/Utility Detector]
+    hold: {var: server_room_off_delay}
+
+
+person_home:
+  sources:
+    - {state: States/Fixture Presence}
+    - {manual_actions: true}
+    - {door_lock: Common Room/Entrance Lock}
+  grace: 10m
+
+events:
+  leaving: {label: Leaving}
+  arrived: {label: Arrived}
+  bedtime: {label: Bedtime}
+  woke_up: {label: Woke up}
+  reset_day: {label: Reset day}
+  plant_support: {label: Plant support}
+
+scenes:
+  evening:
+    label: Evening
+    sync_to_home: false
+    rooms:
+      Common Room:
+        default: {on: true, brightness: 40}
+        lights:
+          Lounge Light: {on: true, brightness: 20}
+          Cabinet Light: {on: true, brightness: 90, colorTemperature: 330}
+          Rear Lamp A: {on: true, brightness: {var: back_lamp_brightness}, colorTemperature: 330}
+          Rear Lamp B: {on: true, brightness: {var: back_lamp_brightness}, colorTemperature: 330}
+          Accent Light: {on: true, brightness: 40, colorTemperature: 330}
+          Fixture Ventilator: skip
+          Fixture Corridor: skip
+          Entry Lights: skip
+          Scene Remote: skip
+      Breakfast Room:
+        default: {on: true}
+        lights:
+          Fixture Outlet: skip
+          Spare Outlet: skip
+      Studio:
+        default: {on: true, brightness: 50, colorTemperature: 400}
+      South Room:
+        default: {on: true, brightness: 35, colorTemperature: 420}
+        lights:
+          Circulation Fan: skip
+
+  evening_bright:
+    label: Bright Evening
+    sync_to_home: false
+    rooms:
+      Common Room:
+        default: {on: true, brightness: 70, colorTemperature: 330}
+        lights:
+          Fixture Ventilator: skip
+          Fixture Corridor: skip
+          Entry Lights: skip
+          Scene Remote: skip
+      Breakfast Room:
+        default: {on: true}
+        lights:
+          Fixture Outlet: skip
+          Spare Outlet: skip
+
+  night:
+    label: Night Scene
+    sync_to_home: false
+    fade: 4s
+    rooms:
+      Common Room:
+        default: {on: false}
+        lights:
+          Scene Remote: skip
+      Breakfast Room:
+        default: {on: false}
+        lights:
+          Fixture Outlet: skip
+          Spare Outlet: skip
+      Studio:
+        default: {on: false}
+        lights:
+          Studio Shelf Light: {on: true, brightness: {var: night_brightness}, colorTemperature: 450}
+      South Room:
+        default: {on: false}
+
+  lights_off:
+    label: Lights OFF
+    sync_to_home: false
+    rooms:
+      Common Room:
+        default: {on: false}
+        lights:
+          Scene Remote: skip
+      Breakfast Room:
+        default: {on: false}
+        lights:
+          Fixture Outlet: skip
+          Spare Outlet: skip
+      Kitchen: {default: {on: false}}
+      Studio: {default: {on: false}}
+      South Room: {default: {on: false}}
+      Washroom:
+        default: {on: false}
+        lights:
+          Washroom Extractor: skip
+      Studio Washroom:
+        default: {on: false}
+        lights:
+          Studio Extractor: skip
+
+  shutdown:
+    label: Shutdown
+    sync_to_home: false
+    rooms:
+      Common Room:
+        default: {on: false}
+        lights:
+          Scene Remote: skip
+      Breakfast Room:
+        default: {on: false}
+        lights:
+          Fixture Outlet: skip
+          Spare Outlet: skip
+      Kitchen: {default: {on: false}}
+      Studio: {default: {on: false}}
+      South Room: {default: {on: false}}
+      Washroom: {default: {on: false}}
+      Studio Washroom: {default: {on: false}}
+
+advisors:
+  window: {enabled: true}
+---
+routine: home.bathroom_humidity_fan
+mode: single
+triggers:
+  - device: {device: {room: South Room, name: Bath Detector, type: humidity}, above: 65}
+steps:
+  - home.set: {device: Washroom/Washroom Extractor, on: true}
+  - wait_until:
+      condition:
+        device: {room: South Room, name: Bath Detector, type: humidity}
+        below: 55
+      for: 5m
+      timeout: 60m
+  - if: {not: {variable: {name: bedroom_bathroom_occupied, is: occupied}}}
+    then:
+      - home.set: {device: Washroom/Washroom Extractor, on: false}
+---
+routine: home.bedroom_bathroom_lights
+mode: restart
+triggers:
+  - variable: {name: bedroom_bathroom_occupied}
+steps:
+  - if: {variable: {name: bedroom_bathroom_occupied, is: occupied}}
+    then:
+      - home.set: {device: Washroom/Washroom, on: true}
+      - home.set: {device: Washroom/Washroom Extractor, on: true}
+  - if: {variable: {name: bedroom_bathroom_occupied, is: empty}}
+    then:
+      - home.set: {device: Washroom/Washroom, on: false}
+      - if:
+          device: {room: South Room, name: Bath Detector, type: humidity}
+          below: 55
+        then:
+          - home.set: {device: Washroom/Washroom Extractor, on: false}
+        else:
+          - wait_until:
+              condition:
+                device: {room: South Room, name: Bath Detector, type: humidity}
+                below: 55
+              for: 5m
+              timeout: 60m
+              on_timeout: continue
+          - home.set: {device: Washroom/Washroom Extractor, on: false}
+---
+routine: home.closet_light
+mode: restart
+triggers:
+  - variable: {name: closet_occupied}
+steps:
+  - if: {variable: {name: closet_occupied, is: occupied}}
+    then:
+      - home.set: {device: Washroom/Storage Light, on: true}
+  - if: {variable: {name: closet_occupied, is: empty}}
+    then:
+      - home.set: {device: Washroom/Storage Light, on: false}
+---
+routine: home.door_watch
+mode: parallel
+triggers:
+  - device: {device: Common Room/Entrance Lock, to: unlocked}
+steps:
+  - choose:
+      - when: {variable: {name: house_mode, in: [Sleep, Vacation]}}
+        steps:
+          - notify:
+              title: Front door unlocked
+              message: "The front door was unlocked while the house is in {{ var.house_mode }} mode."
+              tier: urgent
+              key: door_watch
+              cooldown: 5m
+      - when:
+          any:
+            - variable: {name: house_mode, is: Away}
+            - variable: {name: person_home, is: away}
+        steps:
+          - notify:
+              title: Front door unlocked
+              message: "The front door was unlocked while nobody is marked home. Was that you?"
+              tier: normal
+              key: door_watch
+              cooldown: 5m
+---
+routine: home.doorbell_foyer
+mode: restart
+triggers:
+  - device: {device: Common Room/Entry Chime, to: single}
+conditions:
+  - variable: {name: time_of_day, in: [Evening, Night]}
+steps:
+  - home.set: {device: Common Room/Entry Lights, on: true}
+  - wait: 1m30s
+  - if: {not: {variable: {name: foyer_occupied, is: occupied}}}
+    then:
+      - home.set: {device: Common Room/Entry Lights, on: false}
+---
+routine: home.evening_scene
+mode: single
+triggers:
+  - variable: {name: time_of_day, to: Evening}
+conditions:
+  - variable: {name: house_mode, is: Home}
+  - variable: {name: person_home, is: home}
+steps:
+  - scene.run: {scene: evening}
+  - if: {device: States/Fixture Playback, is: on}
+    then:
+      - home.set: {device: Common Room/Rear Lamp A, brightness: {var: back_lamp_tv_brightness}}
+      - home.set: {device: Common Room/Rear Lamp B, brightness: {var: back_lamp_tv_brightness}}
+---
+routine: home.foyer_lights
+mode: restart
+triggers:
+  - variable: {name: foyer_occupied}
+steps:
+  - if: {variable: {name: foyer_occupied, is: occupied}}
+    then:
+      - home.set: {device: Common Room/Entry Lights, on: true}
+  - if: {variable: {name: foyer_occupied, is: empty}}
+    then:
+      - home.set: {device: Common Room/Entry Lights, on: false}
+---
+routine: home.kitchen_lights
+mode: restart
+triggers:
+  - variable: {name: kitchen_occupied}
+  - {id: night, variable: {name: time_of_day, to: Night}}
+  - {id: sleep, variable: {name: house_mode, to: Sleep}}
+steps:
+  - if:
+      any:
+        - trigger: night
+        - trigger: sleep
+    then:
+      - if: {variable: {name: kitchen_occupied, is: occupied}}
+        then:
+          - home.set: {device: Kitchen/Sink bulb, on: true, brightness: {var: night_brightness}}
+          - home.set: {device: Kitchen/Second Sink Fixture, on: true, brightness: {var: night_brightness}}
+          - home.set: {device: Kitchen/Main light, on: false}
+    else:
+      - if: {variable: {name: kitchen_occupied, is: occupied}}
+        then:
+          - if:
+              any:
+                - variable: {name: time_of_day, is: Night}
+                - variable: {name: house_mode, is: Sleep}
+            then:
+              - home.set: {device: Kitchen/Sink bulb, on: true, brightness: {var: night_brightness}}
+              - home.set: {device: Kitchen/Second Sink Fixture, on: true, brightness: {var: night_brightness}}
+            else:
+              - home.set: {device: Kitchen/Main light, on: true}
+      - if: {variable: {name: kitchen_occupied, is: empty}}
+        then:
+          - home.set: {device: Kitchen/Main light, on: false}
+          - home.set: {device: Kitchen/Sink bulb, on: false}
+          - home.set: {device: Kitchen/Second Sink Fixture, on: false}
+---
+routine: home.night_check
+mode: single
+cooldown: 30m
+triggers:
+  - variable: {name: time_of_day, to: Night}
+  - variable: {name: person_home, to: away}
+steps:
+  - if:
+      device: Common Room/Entrance Lock
+      is: unlocked
+    then:
+      - notify: {title: Front door, message: "The front door is unlocked."}
+  - if:
+      all:
+        - variable: {name: person_home, is: away}
+        - device: {type: light, match: any}
+          is: on
+    then:
+      - notify: {title: Lights on, message: "Nobody's home but some lights are still on."}
+---
+routine: home.office_bathroom_lights
+mode: restart
+triggers:
+  - variable: {name: office_bathroom_occupied}
+steps:
+  - if: {variable: {name: office_bathroom_occupied, is: occupied}}
+    then:
+      - home.set: {device: Studio Washroom/Studio Bath Fixture, on: true}
+      - home.set: {device: Studio Washroom/Studio Extractor, on: true}
+  - if: {variable: {name: office_bathroom_occupied, is: empty}}
+    then:
+      - home.set: {device: Studio Washroom/Studio Bath Fixture, on: false}
+      - home.set: {device: Studio Washroom/Studio Extractor, on: false}
+---
+routine: home.office_lights
+mode: restart
+triggers:
+  - variable: {name: office_occupied}
+steps:
+  - if:
+      all:
+        - variable: {name: office_occupied, is: occupied}
+        - variable: {name: time_of_day, in: [Evening, Night]}
+    then:
+      - home.set: {device: Studio/Desk Fixture, on: true}
+      - home.set: {device: Studio/Studio Shelf Light, on: true}
+  - if: {variable: {name: office_occupied, is: empty}}
+    then:
+      - home.set: {device: Studio/Desk Fixture, on: false}
+      - home.set: {device: Studio/Studio Shelf Light, on: false}
+---
+routine: home.presence_nudge
+mode: single
+cooldown: 12h
+triggers:
+  - held: {device: States/Fixture Network, is: off, for: 40m}
+conditions:
+  - device: States/Fixture Presence
+    is: on
+  - variable: {name: time_of_day, in: [Morning, Afternoon, Evening]}
+  - not: {variable: {name: house_mode, is: Sleep}}
+  - variable: {name: guests, is: false}
+steps:
+  - notify:
+      title: Anyone home?
+      message: "Your phone left the home Wi-Fi 40 minutes ago and Fixture Presence is still on. If nobody's home, turn Fixture Presence off."
+      tier: normal
+      key: presence_nudge
+---
+routine: home.presence_return
+mode: single
+triggers:
+  - variable: {name: person_home, to: home}
+  - device: {device: States/Fixture Network, to: on}
+conditions:
+  - device: States/Fixture Presence
+    is: off
+steps:
+  - state.set: {state: Fixture Presence, on: true}
+---
+routine: home.sleep_mode
+mode: restart
+triggers:
+  - {id: on, device: {device: States/Fixture Mode, to: on}}
+  - {id: off, device: {device: States/Fixture Mode, to: off}}
+steps:
+  - if: {trigger: on}
+    then:
+      - variable.set: {name: house_mode, value: Sleep}
+    else:
+      - if: {variable: {name: house_mode, is: Sleep}}
+        then:
+          - variable.set: {name: house_mode, value: Home}
+---
+routine: home.temperature_guard
+mode: parallel
+triggers:
+  - held: {device: {room: Common Room, name: North Thermostat, type: thermostat}, below: 15.5, for: 30m}
+  - held: {device: {room: Common Room, name: North Thermostat, type: thermostat}, above: 28, for: 30m}
+  - held: {device: {room: South Room, name: South Thermometer, type: temperature}, below: 15.5, for: 30m}
+  - held: {device: {room: South Room, name: South Thermometer, type: temperature}, above: 28, for: 30m}
+  - held: {device: {room: Breakfast Room, name: Dining Thermometer, type: temperature}, below: 15.5, for: 30m}
+  - held: {device: {room: Breakfast Room, name: Dining Thermometer, type: temperature}, above: 28, for: 30m}
+  - held: {device: {room: Studio, name: Studio Thermometer, type: temperature}, below: 15.5, for: 30m}
+  - held: {device: {room: Studio, name: Studio Thermometer, type: temperature}, above: 28, for: 30m}
+steps:
+  - notify:
+      title: Temperature alert
+      message: "{{ trigger.accessory }} has been at {{ trigger.value }} °C for 30 minutes. Check the heating or AC; confirm the equipment is running."
+      tier: urgent
+      key: "temperature_guard {{ trigger.accessory }}"
+      cooldown: 2h
+---
+routine: home.tv_back_lamps
+mode: restart
+triggers:
+  - {id: play, device: {device: States/Fixture Playback, to: on}}
+  - {id: stop, held: {device: States/Fixture Playback, is: off, for: 2m}}
+steps:
+  - choose:
+      - when: {trigger: play}
+        steps:
+          - if: {device: Common Room/Rear Lamp A, is: on}
+            then:
+              - home.set: {device: Common Room/Rear Lamp A, brightness: {var: back_lamp_tv_brightness}}
+          - if: {device: Common Room/Rear Lamp B, is: on}
+            then:
+              - home.set: {device: Common Room/Rear Lamp B, brightness: {var: back_lamp_tv_brightness}}
+      - when: {trigger: stop}
+        steps:
+          - if:
+              all:
+                - {device: Common Room/Rear Lamp A, is: on}
+                - {device: Common Room/Rear Lamp A, below: 6}
+            then:
+              - home.set: {device: Common Room/Rear Lamp A, brightness: {var: back_lamp_brightness}}
+          - if:
+              all:
+                - {device: Common Room/Rear Lamp B, is: on}
+                - {device: Common Room/Rear Lamp B, below: 6}
+            then:
+              - home.set: {device: Common Room/Rear Lamp B, brightness: {var: back_lamp_brightness}}

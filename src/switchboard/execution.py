@@ -17,6 +17,8 @@ from dataclasses import dataclass, replace
 PUBLIC_GRANT = contextvars.ContextVar("public_grant", default=None)
 
 ROUTINE_CAUSE = contextvars.ContextVar("routine_cause", default=None)
+ROUTINE_LOW_RISK = contextvars.ContextVar("routine_low_risk", default=False)
+ROUTINE_WRITE = contextvars.ContextVar("routine_write", default=None)
 
 ORIGINS = ("agent", "owner", "routine", "event_rule", "schedule", "system")
 TRACEPARENT = re.compile(r"00-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}")

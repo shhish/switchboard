@@ -388,6 +388,7 @@ class Core:
             "lazylibrarian": "lazylibrarian",
             "things": "things",
             "apple_notes": "apple_notes",
+            "music": "music",
             "recipes": "recipes",
             "eventkit": "eventkit",
             "console": "ps5",

@@ -48,6 +48,23 @@ public enum Operation: String, Codable, Sendable {
   case appleNotesAccess = "apple_notes.request_access"
   case appleNotesSearch = "apple_notes.search"
   case appleNotesGet = "apple_notes.get"
+  case musicStatus = "music.status"
+  case musicAccess = "music.request_access"
+  case musicTracks = "music.tracks"
+  case musicArtworkMissing = "music.artwork_missing"
+  case musicPlaylists = "music.playlists"
+  case musicPlaylistTracks = "music.playlist_tracks"
+  case musicPlaylistCreate = "music.playlist_create"
+  case musicPlaylistRename = "music.playlist_rename"
+  case musicPlaylistAdd = "music.playlist_add"
+  case musicPlaylistRemove = "music.playlist_remove"
+  case musicPlaylistDelete = "music.playlist_delete"
+  case musicTrackUpdate = "music.track_update"
+  case musicTracksDelete = "music.tracks_delete"
+  case musicArtworkExport = "music.artwork_export"
+  case musicArtworkSet = "music.artwork_set"
+  case musicNowPlaying = "music.now_playing"
+  case musicControl = "music.control"
   case thingsStatus = "things.status"
   case thingsAccess = "things.request_access"
   case thingsLists = "things.lists"
@@ -154,6 +171,10 @@ public struct Request: Sendable {
       try validateAppleNotes()
       return
     }
+    if method.isMusic {
+      try validateMusic()
+      return
+    }
     if method == .notesSearch || method == .notesGet {
       try Notes.validate(self)
       return
@@ -205,6 +226,10 @@ public struct Request: Sendable {
       fields = ["reminder_id", "list_ids", "title", "due", "notes", "priority"]
       required = ["reminder_id", "list_ids"]
     case .appleNotesStatus, .appleNotesAccess, .appleNotesSearch, .appleNotesGet,
+      .musicStatus, .musicAccess, .musicTracks, .musicArtworkMissing, .musicPlaylists,
+      .musicPlaylistTracks, .musicPlaylistCreate, .musicPlaylistRename, .musicPlaylistAdd,
+      .musicPlaylistRemove, .musicPlaylistDelete, .musicTrackUpdate, .musicTracksDelete,
+      .musicArtworkExport, .musicArtworkSet, .musicNowPlaying, .musicControl,
       .notesSearch, .notesGet, .netProbe, .netAccess, .remoteSSH, .thingsStatus, .thingsAccess,
       .thingsLists,
       .thingsSearch,
@@ -298,6 +323,15 @@ public enum Router {
         "unsupported": "Things AppleScript cannot create native checklist or Evening items",
       ]
       var message = messages[code] ?? messages["backend_error"]!
+      if operation?.isMusic == true {
+        let music = [
+          "unsupported": "Music refused this change (streamed or protected item)",
+          "resource_denied":
+            "Smart, special, folder or non-empty folder playlists cannot be changed this way",
+          "unauthorized": "Music Automation access required; use the local owner CLI",
+        ]
+        message = music[code] ?? message
+      }
       if operation == .updateEvent && code == "resource_denied" {
         message += "; change events with attendees or another organizer in Calendar"
       }

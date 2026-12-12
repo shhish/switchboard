@@ -298,9 +298,10 @@ async def test_declarative_tool_meta_both_eras(server, config, modern):
         else:
             assert "anthropic/requiresUserInteraction" not in meta
         assert bool(meta.get("anthropic/alwaysLoad")) == cap.always_load
-        if name in large or name.endswith("_log"):
-            assert 50_000 < meta["anthropic/maxResultSizeChars"] <= 500_000
+        if cap.max_result_chars is not None:
             assert meta["anthropic/maxResultSizeChars"] == cap.max_result_chars
+        if name in large or (cap.tier == "read" and name.endswith("_log")):
+            assert 50_000 < meta["anthropic/maxResultSizeChars"] <= 500_000
         assert tool["annotations"] == cap.annotations
 
 

@@ -5,15 +5,15 @@
 **One set of hands in your house for every AI agent you use.**
 
 Ask Claude to wake the PS5. Ask Codex why Sonarr restarted at 3am. Ask ChatGPT to dim the bedroom lights.<br/>
-They all go through the same 175 tools, one rulebook and one audit log, running on your own Mac.
+They all go through the same 223 tools, one rulebook and one audit log, running on your own Mac.
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![175 tools](https://img.shields.io/badge/tools-175-success?style=flat-square)
+![223 tools](https://img.shields.io/badge/tools-223-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 175 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 223 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -35,8 +35,11 @@ More things you can ask:
 | --- | --- | --- |
 | *"Turn on the PS5 and start Astro Bot"* | `console_wake` → `console_launch` | The console wakes from rest and the game boots |
 | *"Tell me when Dune: Part Two is ready"* | `alerts_watch_add` | One notification on your phone when it lands in Plex |
+| *"What songs in my library have I never played?"* | `music_tracks_find` | Unplayed tracks from your Apple Music library |
 | *"What should we watch tonight?"* | `media_find_unwatched` | Unwatched picks from your Plex library |
 | *"Movie mode in the living room"* | `home_run_scene` | Your Apple Home scene runs |
+| *"Why did the kitchen light turn off?"* | `home_journal` | See the routine, occupancy and any manual override in one timeline |
+| *"Keep the office occupied for 45 minutes"* | `home_occupancy_hold` | Hold occupancy until the timer ends or you leave. A presence gate keeps dog motion from triggering room routines while you’re away |
 | *"Pause the ad blocker for 15 minutes"* | `dns_pause` | AdGuard stops blocking, then turns itself back on |
 | *"Push the dentist to-do to Friday"* | `tasks_search` → `tasks_update` | The Things 3 to-do moves |
 | *"Anything clash with dinner on Saturday?"* | `calendar_upcoming` | Conflicts from your real calendars |
@@ -46,7 +49,8 @@ More things you can ask:
 | *"Put 'watch together' on the iPlex board"* | `board_add` | An Ideas card in the shared Gitea Slate, linked to iPlex |
 | *"Media Doctor can't read the disks; restart the privacy service"* | `elevate_request` | Face ID on your iPhone, then the Mac runs it as root and posts the result |
 | *"Is this PR green, and is the checkout safe to edit?"* | `git_pr` → `git_local_status` | Gitea CI results and changes in each local worktree |
-| *"Turn the hall light on with motion after dark"* | `routines_propose` | A routine draft you approve once; then it runs on its own |
+| *"Turn the hall light on with motion after dark"* | `routines_propose` | A draft the agent can activate with your permission, or send to the Server app for approval |
+| *"Show what the lights will do while I’m away"* | `home_replay_preview` | See the recorded day, replay times and final lights-off schedule |
 | *"What should the next agent know about this server?"* | `memory_brief` → `memory_remember` | Shared facts with sources, stale flags and owner-reviewed proposals |
 | *"What did the agents do overnight?"* | `audit_digest` | A summary of calls, errors, loops and writes |
 | *"Will a disk fill up soon?"* | `storage_status` → `storage_history` | Shared APFS free space, fill estimates and drive-health warnings |
@@ -57,7 +61,7 @@ More things you can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 175 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 223 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -77,6 +81,7 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 | 🎬 **Watch things**<br/><sub>`media_*` · 17 tools</sub> | Request movies and shows through Seerr, "what should I watch?", continue watching, who watched what, downloads; Plex sessions with separate episode and show names, artwork rating keys, bandwidth and local/remote state. |
 | 🔀 **Ship code**<br/><sub>`git_*` · 13 tools</sub> | Gitea PRs, comments, CI jobs and redacted logs, shared checkout status, and annotated release tags. One-call landing rebases, waits for CI, reruns load flakes, and recovers from interrupted Gitea reads and lost merge responses. CI waits support an explicit timeout up to 10 minutes. Landing can explicitly allow absent CI checks on repos without PR workflows. |
 | 📋 **Share the work**<br/><sub>`board_*` · 11 tools</sub> | One Gitea Slate board for ideas, claimed work and structured questions for you. Siri ideas in Things become Ideas cards, merged PRs close cards, and a Stop hook checks for updates on claimed cards. Answer waits support an explicit timeout up to 280 seconds. |
+| **Scan Slate cards**<br/><sub>`board_list` · `board_card`</sub> | One-line card summaries, progress checklists, links to work and a headline for each comment. Slate derives summaries from existing issue descriptions. Agents can attach PRs, canvases and builds as they appear with `board_comment` or `board_move`. |
 | **Coordinate agent sessions**<br/><sub>`agents_*` · 7 tools</sub> | Claude Code and Codex announce their sessions and see inbox previews. Agents can claim paths, worktrees, services and cards, and message other sessions. `ops_capacity` shows Mac pressure, simulator leases, and build and test queues. |
 | **Answer on Slate**<br/><sub>`board_ask` · `board_answer`</sub> | Yes/no, choice, text, forms and plans in the Server app, with evidence, pictures on all 8 choices and up to 4 captioned pictures per question. Card titles fit in 70 characters, prompts in 120 and question details in 400. Agents can wait or read answers in their next brief. |
 | **Hand over a key**<br/><sub>`board_ask` · `board_answer`</sub> | An agent asks for an API key; your answer goes straight into an allowlisted Keychain item or 0600 file. The board, comments, audit log and app keep only "provided", and no tool reads it back. |
@@ -85,9 +90,10 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 | **Approve Mac root commands**<br/><sub>`elevate_*` · 4 tools</sub> | Approve recipes or custom commands in the Server iPhone app with Face ID. Its Secure Enclave signs the request; the native root helper verifies and runs it. Switchboard posts the result on Slate. |
 | 🎮 **Play**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; list your games, launch or close one. |
 | 🛡️ **Home network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home on the Pi: what it answered and blocked, for which devices; inspect query logs, allow or block domains, refresh filter lists and pause blocking. |
-| 💡 **Run the house**<br/><sub>`home_*` `routines_*` · 18 tools</sub> | Lights, accessories and scenes in Apple Home, and routines that run on their own: motion, held-open, time and sunset triggers. Locks and garage doors need your approval. |
+| 💡 **Run the house**<br/><sub>`home_*` `routines_*` · 51 tools</sub> | Lights, scenes and routines in Apple Home. Agents can turn on low-risk routines with your permission. Review higher-risk routines in one tap. Branch and set time limits in workflows, get a daily digest, and replay recorded lighting on vacation. |
 | ✅ **Get things done**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete; create Things projects while the Mac is locked. |
 | 📚 **Remember things**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Search Apple Notes, your Obsidian vault and recipes, request books, and learn your names for things. |
+| 🎵 **Listen**<br/><sub>`music_*` · 15 tools</sub> | Analyze your Apple Music library, build playlists, edit ratings and artwork, and control playback. |
 | 🧠 **Share what agents learn**<br/><sub>`memory_*` · 11 tools</sub> | Durable facts and preferences for Claude, Codex and ChatGPT; source history, scoped search and Markdown import/export, kept current with daily review findings and owner digests. |
 | 🕵️ **Keep an eye on the agents**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A tamper-evident log of every call, "why did that happen?", and "tell me when". |
 | 🌦️ **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
@@ -117,7 +123,7 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 - **The policy is a file you own.** Anything it doesn't mention is refused.
 - **No `exec`.** No shell, no raw HTTP passthrough, no Docker socket, no reboot, and nothing to do with money, ever.
 - **Service credentials stay in owner-only files.** Note contents never enter the audit log; agents must move any secrets they find straight into secure configuration.
-- **One signed macOS helper** holds the Calendar, Reminders, Things, Apple Notes and network permissions, so terminals and agents don't need them.
+- **One signed macOS helper** holds the Calendar, Reminders, Things, Apple Notes, Music and network permissions, so terminals and agents don't need them.
 
 More in the [security model](docs/SECURITY.md).
 
@@ -185,8 +191,13 @@ Local Git reads stay under configured roots; merges and release tags pin the SHA
 <summary><b>Run the house</b> · <code>home_*</code></summary>
 
 - Lights, accessories and scenes through a HomeKit relay such as [HomeRelay](https://github.com/shhish/HomeRelay).
+- **Adaptive scenes** apply a look room by room, flag missing lights, and save the prior state for undo. Sync the current look to Apple Home for the Home app or Siri, with a backup before replacing an eligible Apple Home scene.
 - Locks, garage doors and other sensitive accessories sit on a separate allowlist, and every change needs an exact, single-use approval.
-- **Routines:** agents draft them in a small checked YAML language and you approve each version by its hash. Triggers: a device change or crossing, "held open for 15 minutes", offline, a time, an interval, sunrise or sunset with an offset, or a manual run. Conditions: device values, time windows, day or night, recent history ("motion in the last 10 minutes"), the weather and whether you're in a meeting. Switchboard's own outage alerts can start a routine too. Steps: set devices, run scenes, notify, wait, wait until, if/else, repeat, and any tool the routine's approved scopes allow.
+- **Routines:** agents draft them in checked YAML. Grant low-risk activation once, or approve a specific version in the Server app. Triggers: a device change or crossing, "held open for 15 minutes", offline, a time, an interval, sunrise or sunset with an offset, or a manual run. Conditions: device values, time windows, day or night, recent history ("motion in the last 10 minutes"), the weather and whether you're in a meeting. Switchboard's own outage alerts can start a routine too. Steps: set devices, run scenes, notify, wait, wait until, if/else, repeat, and any tool the routine's approved scopes allow.
+  A return-home signal can start a routine while Home Presence is off. Scene runs and restores report which devices were applied, skipped or interrupted.
+- **Dog walks and window advice.** Log walks from Apple Home lock and foyer activity, get a vacation sitter reminder, and use NWS forecasts for rain and window advice.
+- **Home journal and learning:** See attributed device changes, room occupancy and routine outcomes. Switchboard computes room rhythms and proposes changes based on repeated patterns. You decide whether to accept them.
+- **House variables and events:** routines can share house modes and settings, track room occupancy with motion sensors, follow day and night schedules, and react to named events like Bedtime.
 - A routine follows HomeRelay's event stream from where it left off, so a restart misses nothing; its runs and waits survive restarts too. It never re-triggers itself on its own writes, and five failures in a row turn it off.
 </details>
 
@@ -197,6 +208,13 @@ Local Git reads stay under configured roots; merges and release tags pin the SHA
 - **Reminders:** due and overdue, add (timed or all-day), edit and complete.
 - **Calendar:** upcoming events and conflicts; create and edit, one occurrence of a recurring event at a time. Events with other attendees stay in the Calendar app.
 - Writes only go to the lists and projects your policy allows.
+</details>
+
+<details>
+<summary><b>Listen</b> · <code>music_*</code></summary>
+
+- **Apple Music:** library reports and track search, playlist edits, ratings, artwork and playback. Deleting tracks from the library or deleting a playlist requires a one-time approval.
+- **Owner setup:** deploy the signed helper, then run `scripts/owner-enable-music.sh` locally to grant Music Automation access.
 </details>
 
 <details>

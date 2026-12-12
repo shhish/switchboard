@@ -48,6 +48,7 @@ DOMAIN_MAP = {
     "calendar_": "Calendar events, conflicts and edits",
     "notes_": "Markdown vault search and note reads",
     "recipes_": "saved recipes, ingredients and cooking steps",
+    "music_": "Apple Music library, playlists, artwork and playback",
     "books_": "ebooks and audiobooks: search, requests and availability",
     "weather_": "NWS home observations, forecasts and weather alerts",
     "memory_": "durable shared facts, preferences, provenance and owner-reviewed proposals",

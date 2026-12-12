@@ -47,7 +47,7 @@ def register(registry):
         "weather_now",
         "Current home weather",
         "Home weather: current NWS observations. Use when checking current weather at home. "
-        "Requires configured NWS location. Returns observations in Fahrenheit and Celsius; "
+        "Requires configured NWS location. Returns Fahrenheit, Celsius and cloud cover. "
         "report observation time and stale age.",
         scope="weather:read",
         service="NWS",
@@ -60,6 +60,7 @@ def register(registry):
             feels_like_c=NULL_NUMBER,
             conditions=NULL_TEXT,
             humidity_percent=NULL_NUMBER,
+            cloud_cover_percent=NULL_NUMBER,
             wind_mph=NULL_NUMBER,
             wind_direction=NULL_TEXT,
             wind_degrees=NULL_NUMBER,

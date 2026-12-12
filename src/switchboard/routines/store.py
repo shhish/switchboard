@@ -1,6 +1,6 @@
 """Routine tables in Switchboard's state database.
 
-Versions are immutable once written; the owner's approval flips one version to
+Versions are immutable once written; activation flips one version to
 `active`. Runs and their step journal survive restarts, so a run resumes where
 it stopped instead of repeating writes.
 """
@@ -17,7 +17,7 @@ CREATE TABLE IF NOT EXISTS routine_versions (
 CREATE TABLE IF NOT EXISTS routine_runs (
     run_id TEXT PRIMARY KEY, routine TEXT NOT NULL, hash TEXT NOT NULL, trigger TEXT NOT NULL,
     status TEXT NOT NULL, depth INTEGER NOT NULL DEFAULT 0, cause TEXT, started_at REAL NOT NULL,
-    finished_at REAL, error TEXT, trace_id TEXT);
+    finished_at REAL, error TEXT, trace_id TEXT, generation INTEGER NOT NULL DEFAULT 0);
 CREATE INDEX IF NOT EXISTS routine_runs_routine ON routine_runs(routine, started_at DESC);
 CREATE INDEX IF NOT EXISTS routine_runs_open ON routine_runs(status)
     WHERE status IN ('running', 'waiting');
@@ -35,6 +35,9 @@ CREATE TABLE IF NOT EXISTS routine_fired (
 CREATE TABLE IF NOT EXISTS routine_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
+# A key outside the routine name grammar lets an existing house.model routine
+# keep its own versions, while both documents use the same approval store.
+MODEL_RECORD = "model:house.model"
 OPEN = ("running", "waiting")
 
 
@@ -43,6 +46,19 @@ class RoutineStore:
         self.db = storage.db
         self.clock = clock
         self.db.executescript(SCHEMA)
+        if "generation" not in {
+            r["name"] for r in self.db.execute("PRAGMA table_info(routine_runs)")
+        }:
+            self.db.execute(
+                "ALTER TABLE routine_runs ADD COLUMN generation INTEGER NOT NULL DEFAULT 0"
+            )
+        self.db.execute(
+            "INSERT OR IGNORE INTO routine_meta "
+            "SELECT 'breaker_block:' || v.hash, '1' FROM routine_versions v "
+            "WHERE v.status IN ('disabled','superseded','proposed') AND ("
+            "v.note GLOB '[0-9]* failed runs in a row' OR EXISTS (SELECT 1 FROM routine_meta m "
+            "WHERE m.key='disabled_cause:' || v.hash AND m.value='breaker'))"
+        )
         self.db.commit()
 
     # MARK: - Meta
@@ -67,10 +83,38 @@ class RoutineStore:
 
     def add_version(self, routine, source, definition, scopes, author, hashed):
         existing = self.db.execute(
-            "SELECT routine, version, status FROM routine_versions WHERE hash=?", (hashed,)
+            "SELECT routine, version, status, note, hash FROM routine_versions WHERE hash=?",
+            (hashed,),
         ).fetchone()
         if existing:
-            return dict(existing) | {"existing": True}
+            if existing["status"] == "superseded":
+                with self.db:
+                    self.preserve_breaker(dict(existing))
+                    self.db.execute(
+                        "UPDATE routine_versions SET status='proposed', approved_at=NULL, "
+                        "approved_by=NULL, note=NULL, created_at=?, author=?, yaml=?, "
+                        "definition=?, scopes=? WHERE hash=?",
+                        (
+                            self.clock(),
+                            author,
+                            source,
+                            json.dumps(definition),
+                            json.dumps(sorted(scopes)),
+                            hashed,
+                        ),
+                    )
+                    self.db.execute(
+                        "INSERT INTO routine_meta VALUES (?,1) ON CONFLICT(key) "
+                        "DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                        (f"proposal_generation:{hashed}",),
+                    )
+                return {
+                    "routine": existing["routine"],
+                    "version": existing["version"],
+                    "status": "proposed",
+                    "existing": False,
+                }
+            return {k: existing[k] for k in ("routine", "version", "status")} | {"existing": True}
         with self.db:
             row = self.db.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 AS v FROM routine_versions WHERE routine=?",
@@ -133,29 +177,76 @@ class RoutineStore:
         out["scopes"] = json.loads(out["scopes"])
         return out
 
-    def approve(self, hashed, owner):
+    def generation(self, hashed):
+        return int(self.meta(f"activation_generation:{hashed}", 0))
+
+    def breaker_blocked(self, version):
+        return (
+            self.meta(f"breaker_block:{version['hash']}") == "1"
+            or self.disabled_cause(version) == "breaker"
+        )
+
+    def preserve_breaker(self, version):
+        if self.breaker_blocked(version):
+            self.db.execute(
+                "INSERT OR IGNORE INTO routine_meta VALUES (?, '1')",
+                (f"breaker_block:{version['hash']}",),
+            )
+
+    def approve(self, hashed, approver, *, on_approve=None):
         """Activates one version; the routine's previous active version is superseded."""
         version = self.version(hashed=hashed)
         if version is None:
             return None
+        is_owner = approver in ("owner", "owner (Server app)")
+        if self.breaker_blocked(version) and not is_owner:
+            return None
         with self.db:
+            for previous in self.db.execute(
+                "SELECT hash,note FROM routine_versions WHERE routine=? AND status='disabled'",
+                (version["routine"],),
+            ):
+                self.preserve_breaker(dict(previous))
+            if is_owner:
+                self.db.execute(
+                    "DELETE FROM routine_meta WHERE key=?", (f"breaker_block:{hashed}",)
+                )
+            if version["status"] != "active":
+                self.db.execute(
+                    "INSERT INTO routine_meta VALUES (?,1) ON CONFLICT(key) "
+                    "DO UPDATE SET value=CAST(value AS INTEGER)+1",
+                    (f"activation_generation:{hashed}",),
+                )
             self.db.execute(
                 (
                     "UPDATE routine_versions SET status='superseded' "
-                    "WHERE routine=? AND status='active'"
+                    "WHERE routine=? AND status IN ('active','disabled') AND hash!=?"
                 ),
-                (version["routine"],),
+                (version["routine"], hashed),
             )
             self.db.execute(
                 (
                     "UPDATE routine_versions SET status='active', approved_at=?, "
                     "approved_by=?, note=NULL WHERE hash=?"
                 ),
-                (self.clock(), owner, hashed),
+                (self.clock(), approver, hashed),
             )
+            if version["routine"] != MODEL_RECORD:
+                self.clear_triggers(version["routine"], commit=False)
+            self.db.execute(
+                "DELETE FROM routine_meta WHERE key IN (?,?)",
+                (f"disabled:{hashed}", f"disabled_cause:{hashed}"),
+            )
+            self.db.execute(
+                "INSERT OR REPLACE INTO routine_meta "
+                "SELECT ?,coalesce(max(rowid),0) FROM routine_runs WHERE hash=?",
+                (f"breaker_floor:{hashed}", hashed),
+            )
+            if on_approve:
+                on_approve()
         return self.version(hashed=hashed)
 
-    def set_status(self, routine, status, note=None, *, only=("active",)):
+    def set_status(self, routine, status, note=None, *, only=("active",), on_change=None):
         with self.db:
             cur = self.db.execute(
                 (
@@ -164,46 +255,75 @@ class RoutineStore:
                 ),
                 (status, note, routine, *only),
             )
+            if cur.rowcount and on_change:
+                on_change()
         return cur.rowcount
+
+    def disable_version(self, version, cause, token, note, on_change=None):
+        def record():
+            self.db.executemany(
+                "INSERT OR REPLACE INTO routine_meta VALUES (?,?)",
+                (
+                    (f"disabled:{version['hash']}", token),
+                    (f"disabled_cause:{version['hash']}", cause),
+                ),
+            )
+            if cause == "breaker":
+                self.preserve_breaker(version)
+            if on_change:
+                on_change()
+
+        return self.set_status(version["routine"], "disabled", note, on_change=record)
+
+    def disabled_cause(self, version):
+        number, _, reason = (version.get("note") or "").partition(" ")
+        legacy = "breaker" if number.isdigit() and reason == "failed runs in a row" else "person"
+        return self.meta(f"disabled_cause:{version['hash']}", legacy)
 
     # MARK: - Runs
 
-    def add_run(self, run_id, routine, hashed, trigger, depth, cause, trace_id):
+    def add_run(
+        self, run_id, routine, hashed, trigger, depth, cause, trace_id, *, status="running"
+    ):
         with self.db:
             self.db.execute(
                 (
                     "INSERT INTO routine_runs "
-                    "(run_id, routine, hash, trigger, status, depth, cause, started_at, trace_id) "
-                    "VALUES (?, ?, ?, ?, 'running', ?, ?, ?, ?)"
+                    "(run_id, routine, hash, trigger, status, depth, cause, started_at, "
+                    "trace_id, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
                 ),
                 (
                     run_id,
                     routine,
                     hashed,
                     json.dumps(trigger),
+                    status,
                     depth,
                     cause,
                     self.clock(),
                     trace_id,
+                    self.generation(hashed),
                 ),
             )
 
-    def finish_run(self, run_id, status, error=None):
+    def finish_run(self, run_id, status, error=None, *, on_finish=None):
         with self.db:
-            self.db.execute(
+            updated = self.db.execute(
                 (
                     "UPDATE routine_runs SET status=?, finished_at=?, error=? "
-                    "WHERE run_id=? AND status IN ('running', 'waiting')"
+                    "WHERE run_id=? AND status IN ('running', 'waiting', 'queued')"
                 ),
                 (status, self.clock(), error, run_id),
             )
+        if updated.rowcount and on_finish is not None:
+            on_finish(self.run(run_id))
 
     def set_run_status(self, run_id, status):
         with self.db:
             self.db.execute(
                 (
                     "UPDATE routine_runs SET status=? "
-                    "WHERE run_id=? AND status IN ('running', 'waiting')"
+                    "WHERE run_id=? AND status IN ('running', 'waiting', 'queued')"
                 ),
                 (status, run_id),
             )
@@ -227,7 +347,25 @@ class RoutineStore:
             self.decode_run(r)
             for r in self.db.execute(
                 "SELECT * FROM routine_runs "
-                "WHERE status IN ('running', 'waiting') ORDER BY started_at"
+                "WHERE status IN ('running', 'waiting', 'queued') ORDER BY started_at, rowid"
+            )
+        ]
+
+    def begin_queued_run(self, run_id):
+        with self.db:
+            self.db.execute(
+                "UPDATE routine_runs SET status='running', started_at=? "
+                "WHERE run_id=? AND status='queued'",
+                (self.clock(), run_id),
+            )
+
+    def queued_runs(self, routine):
+        return [
+            self.decode_run(row)
+            for row in self.db.execute(
+                "SELECT * FROM routine_runs WHERE routine=? AND status='queued' "
+                "ORDER BY started_at, rowid",
+                (routine,),
             )
         ]
 
@@ -239,25 +377,57 @@ class RoutineStore:
         out["trigger"] = json.loads(out["trigger"])
         return out
 
+    def counts_as_failure(self, run_id):
+        row = self.db.execute(
+            "SELECT status,error FROM routine_runs WHERE run_id=?", (run_id,)
+        ).fetchone()
+        return bool(
+            row
+            and (
+                row["status"] in ("failed", "indeterminate")
+                or (row["status"] == "stopped" and row["error"] == "max_runtime")
+                or (
+                    row["status"] == "succeeded"
+                    and self.db.execute(
+                        "SELECT 1 FROM routine_steps WHERE run_id=? AND status='failed' "
+                        "AND path NOT LIKE 'on_error.%' LIMIT 1",
+                        (run_id,),
+                    ).fetchone()
+                )
+            )
+        )
+
     def recent_failures(self, routine, hashed):
-        """Consecutive failed runs of this version, newest first."""
+        """Consecutive failures since the version was last activated."""
         count = 0
         for row in self.db.execute(
-            (
-                "SELECT status FROM routine_runs "
-                "WHERE routine=? AND hash=? AND status NOT IN ('running', 'waiting') "
-                "ORDER BY started_at DESC LIMIT 10"
-            ),
-            (routine, hashed),
+            "SELECT run_id FROM routine_runs WHERE routine=? AND hash=? AND rowid>? "
+            "AND status NOT IN ('running','waiting','queued','superseded','cancelled','disabled') "
+            "ORDER BY started_at DESC,rowid DESC LIMIT 10",
+            (routine, hashed, int(self.meta(f"breaker_floor:{hashed}", 0))),
         ):
-            if row["status"] not in ("failed", "indeterminate"):
+            if not self.counts_as_failure(row["run_id"]):
                 break
             count += 1
         return count
 
+    def newer_run_started(self, run_id, routine):
+        return (
+            self.db.execute(
+                "SELECT 1 FROM routine_runs candidate "
+                "JOIN routine_runs original ON original.run_id=? "
+                "WHERE candidate.routine=? AND candidate.status!='queued' "
+                "AND (candidate.started_at,candidate.rowid)>(original.started_at,original.rowid) "
+                "LIMIT 1",
+                (run_id, routine),
+            ).fetchone()
+            is not None
+        )
+
     def last_started(self, routine):
         row = self.db.execute(
-            "SELECT MAX(started_at) AS t FROM routine_runs WHERE routine=?", (routine,)
+            "SELECT MAX(started_at) AS t FROM routine_runs WHERE routine=? AND status!='queued'",
+            (routine,),
         ).fetchone()
         return row["t"]
 
@@ -285,6 +455,17 @@ class RoutineStore:
                 "SELECT * FROM routine_steps WHERE run_id=? ORDER BY started_at, path", (run_id,)
             )
         ]
+
+    def record_decision(self, run_id, path, kind, output):
+        now = self.clock()
+        with self.db:
+            self.db.execute(
+                "INSERT INTO routine_steps (run_id,path,kind,status,output,started_at,finished_at) "
+                "VALUES (?,?,?,'done',?,?,?) ON CONFLICT(run_id,path) DO UPDATE SET "
+                "status='done', output=excluded.output, finished_at=excluded.finished_at "
+                "WHERE routine_steps.status='started'",
+                (run_id, path, kind, json.dumps(output), now, now),
+            )
 
     def start_step(self, run_id, path, kind, detail=None, wake_at=None):
         with self.db:
@@ -379,7 +560,8 @@ class RoutineStore:
                 (routine, trigger, ms),
             )
 
-    def clear_triggers(self, routine):
-        with self.db:
-            self.db.execute("DELETE FROM routine_held WHERE routine=?", (routine,))
-            self.db.execute("DELETE FROM routine_fired WHERE routine=?", (routine,))
+    def clear_triggers(self, routine, *, commit=True):
+        self.db.execute("DELETE FROM routine_held WHERE routine=?", (routine,))
+        self.db.execute("DELETE FROM routine_fired WHERE routine=?", (routine,))
+        if commit:
+            self.db.commit()

@@ -315,7 +315,7 @@ def next_event(
     latitude: float,
     longitude: float,
     tz: ZoneInfo,
-    offset_minutes: int = 0,
+    offset_minutes: float = 0,
 ) -> datetime | None:
     """event is "sunrise", "sunset", "dawn" or "dusk"; the first occurrence
     (plus offset) strictly after `after`, searching up to 370 days; None if none (polar).
@@ -331,7 +331,7 @@ def next_event(
         raise ValueError(f"longitude out of range [-180, 180]: {longitude}")
 
     start_date = after.astimezone(tz).date()
-    days_back = max(0, (offset_minutes + 1439) // 1440) if offset_minutes > 0 else 0
+    days_back = max(0, math.ceil(offset_minutes / 1440))
 
     for day_offset in range(-days_back, 371):
         cur_day = start_date + timedelta(days=day_offset)
@@ -350,7 +350,7 @@ def next_event(
 
         if ev_dt is not None:
             candidate = (ev_dt.astimezone(UTC) + timedelta(minutes=offset_minutes)).astimezone(tz)
-            if candidate > after:
+            if candidate.timestamp() > after.timestamp():
                 return candidate
 
     return None

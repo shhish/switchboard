@@ -69,6 +69,7 @@ DEFAULT_BACKENDS = {
     "notes": {"enabled": False, "root": None, "exclude": []},
     "things": {"enabled": False},
     "apple_notes": {"enabled": False},
+    "music": {"enabled": False},
     "eventkit": {
         "socket": "~/Library/Application Support/switchboard/eventkit.sock",
         "enabled": False,
@@ -494,7 +495,7 @@ class Config:
                 else {"enabled", "root", "exclude"}
                 if name == "notes"
                 else {"enabled"}
-                if name in ("things", "apple_notes")
+                if name in ("things", "apple_notes", "music")
                 else {"socket" if name == "eventkit" else "path", "enabled"}
                 if name in ("eventkit", "maintenance")
                 else {
@@ -549,7 +550,7 @@ class Config:
 
                 validate_settings(settings)
                 continue
-            if name in ("things", "apple_notes"):
+            if name in ("things", "apple_notes", "music"):
                 continue
             if name == "eventkit":
                 path = settings["socket"]

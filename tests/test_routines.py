@@ -129,6 +129,7 @@ class FakeHomeRelay:
             {"id": "routines-paused", "name": "Routines paused", "kind": "switch", "on": False},
         ]
         self.writes = []
+        self.scenes = [{"id": "sc-1", "name": "Movie", "home": "Home", "kind": "user"}]
         self.events = asyncio.Queue()
         self.seq = 0
         self.streams = 0
@@ -136,6 +137,12 @@ class FakeHomeRelay:
 
     def row(self, aid):
         return next(r for r in self.rows if r["id"] == aid)
+
+    def disconnect(self):
+        self.events.put_nowait((None, None))
+
+    def heartbeat(self):
+        self.events.put_nowait((None, {"type": "keepalive"}))
 
     def push(self, cid, value, **extra):
         self.seq += 1
@@ -175,7 +182,14 @@ class FakeHomeRelay:
         async def characteristic(request):
             cid = request.match_info["cid"]
             body = await request.json()
-            self.writes.append(("PUT", cid, body, request.headers.get("X-HomeRelay-Cause")))
+            cause = request.headers.get("X-HomeRelay-Cause")
+            self.writes.append(("PUT", cid, body, cause))
+            if cause == "routine:vacation_replay":
+                for row in self.rows:
+                    for service in row["services"]:
+                        for item in service["characteristics"]:
+                            if item["id"] == cid:
+                                item["value"] = body["value"]
             return web.json_response({"id": cid, "value": body["value"]})
 
         async def states(request):
@@ -190,9 +204,12 @@ class FakeHomeRelay:
             return web.json_response(row)
 
         async def scenes(request):
-            return web.json_response(
-                [{"id": "sc-1", "name": "Movie", "home": "Home", "kind": "user"}]
-            )
+            return web.json_response(self.scenes)
+
+        async def run_scene(request):
+            sid = request.match_info["sid"]
+            self.writes.append(("SCENE", sid, {}, request.headers.get("X-HomeRelay-Cause")))
+            return web.json_response(next(scene for scene in self.scenes if scene["id"] == sid))
 
         async def summary(request):
             return web.json_response({"summary": {"mean": 21.5, "on": 120, "transitions": 2}})
@@ -207,6 +224,11 @@ class FakeHomeRelay:
             await response.write(b": homerelay events\n\n")
             while True:
                 seq, event = await self.events.get()
+                if event is None:
+                    return response
+                if event["type"] == "keepalive":
+                    await response.write(b": keepalive\n\n")
+                    continue
                 await response.write(
                     f"id: {seq}\nevent: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
                 )
@@ -216,6 +238,7 @@ class FakeHomeRelay:
         app.router.add_route("*", "/api/v1/accessories/{aid}", one)
         app.router.add_put("/api/v1/characteristics/{cid}", characteristic)
         app.router.add_get("/api/v1/scenes", scenes)
+        app.router.add_post("/api/v1/scenes/{sid}/run", run_scene)
         app.router.add_get("/api/v1/states", states)
         app.router.add_put("/api/v1/states/{sid}", set_state)
         app.router.add_get("/api/v1/history/summary", summary)
@@ -381,15 +404,11 @@ async def test_propose_checks_devices_and_scopes(home):
         "claude", "routines_approve", {"routine": proposed["routine"], "hash": proposed["hash"]}
     )
     assert refused["error"]["code"] == "scope_denied"
-    # The owner was told.
-    outbox = core.storage.db.execute("SELECT payload FROM alert_outbox").fetchall()
-    assert (
-        any(
-            "routines approve home.hall_motion_light" in json.loads(r["payload"])["body"]
-            for r in outbox
-        )
-        or not core.alerts.channels()
-    )
+    assert proposed["risk"] == {"level": "low", "reasons": []}
+    assert proposed["request_approval"] == {
+        "routine": proposed["routine"],
+        "hash": proposed["hash"],
+    }
 
 
 async def test_motion_turns_the_light_on_and_off(home):
@@ -673,7 +692,6 @@ steps:
 async def test_held_counts_time_already_held(home):
     core, fake = home
     long = GARAGE.replace("for: 1s", "for: 1h")
-    core.routines.index.chars.clear()
     await activate(core, long)
     # The door has been open (per the index) for two hours already.
     char = core.routines.index.chars["c-door"]
@@ -687,7 +705,13 @@ async def test_held_counts_time_already_held(home):
 
 async def test_weather_and_calendar_conditions(home, monkeypatch):
     core, fake = home
-    weather = {"status": "ok", "temp_f": 28.0, "conditions": "Light Snow", "stale": False}
+    weather = {
+        "status": "ok",
+        "temp_f": 28.0,
+        "conditions": "Light Snow",
+        "cloud_cover_percent": 75,
+        "stale": False,
+    }
     busy_until = datetime.now(ZoneInfo("UTC")).timestamp() + 600
 
     async def tools(author, tool, args):
@@ -704,12 +728,15 @@ async def test_weather_and_calendar_conditions(home, monkeypatch):
     cond = parse(
         "routine: a.b\ntriggers: [manual]\n"
         "conditions:\n  - weather: {temp_f: {below: 32}, conditions: snow, alert: true}\n"
+        "  - weather: {cloud_cover_percent: {above: 60}}\n"
         "  - calendar: busy\nsteps: [stop]"
     )["conditions"]
     run = {"author": "claude"}
     assert await core.routines.evaluator.evaluate(cond, run) is True
-    weather["temp_f"] = 40.0
+    weather["cloud_cover_percent"] = 50
     assert await core.routines.evaluator.evaluate(cond, run) is False
+    weather["cloud_cover_percent"] = None
+    assert await core.routines.evaluator.evaluate(cond, run) is None
     weather["stale"] = True
     # Stale weather is unknown: never passes.
     assert await core.routines.evaluator.evaluate(cond, run) is None
@@ -734,3 +761,105 @@ steps:
     await until(lambda: core.routines.store.runs("ops.homerelay_down"))
     run = core.routines.store.runs("ops.homerelay_down")[0]
     assert run["trigger"]["service"] == "homerelay"
+
+
+def test_assess_risk_of_targets_and_nested_steps():
+    from switchboard.routines.risk import assess_risk
+
+    index = HomeIndex()
+    rows = home_rows()
+    rows.append(accessory("lock-1", "Lock", "Hall", "lock", [{"type": "lockMechanism"}]))
+    index.load(rows)
+
+    def risk(step, scenes=()):
+        definition = parse(
+            "routine: test.risk\ntriggers: [manual]\nsteps:\n"
+            f"  - repeat: 2\n    steps: [{{{step}}}]\n"
+        )
+        return assess_risk(definition, index, scenes)
+
+    assert risk("home.set: {device: Hall/Ceiling, on: true}") == {"level": "low", "reasons": []}
+    assert risk("home.set: {device: Hall/Lock, on: true}")["level"] == "owner"
+    assert risk("call: {tool: home_list, args: {}}")["level"] == "owner"
+    assert risk("home.scene: Movie", [{"name": "Movie"}])["level"] == "owner"
+    for aid, level in (("lock-1", "owner"), ("unknown", "owner"), ("light-1", "low")):
+        assert (
+            risk("home.scene: Movie", [{"name": "Movie", "actions": [{"accessoryId": aid}]}])[
+                "level"
+            ]
+            == level
+        )
+    assert assess_risk({"model": "house.model"}, index, []) == {"level": "low", "reasons": []}
+
+
+async def test_scoped_self_activation_notifies_and_rechecks_runtime_target(home, monkeypatch):
+    from .conftest import change_policy
+
+    core, fake = home
+    notices = []
+    monkeypatch.setattr(core.routines, "notify", lambda *args, **kwargs: notices.append(args))
+    proposal = await core.call("claude", "routines_propose", {"yaml": HALL_LIGHT})
+    args = proposal["request_approval"]
+    denied = await core.call("claude", "routines_activate", args)
+    assert denied["error"]["code"] == "scope_denied"
+    change_policy(
+        core.config, lambda p: p["clients"]["claude"]["scopes"].append("routines:activate")
+    )
+    activated = await core.call("claude", "routines_activate", args)
+    assert activated["status"] == "approved", activated
+    listed = await core.call("claude", "routines_list", {})
+    assert listed["routines"][0]["approved_by"] == "claude (low risk)"
+    audit = core.storage.db.execute(
+        "SELECT args_json FROM audit_log WHERE capability='routines_activation'"
+    ).fetchone()
+    assert json.loads(audit["args_json"])["approved_by"] == "claude (low risk)"
+    assert len(notices) == 1
+    assert "claude turned on home.hall_motion_light" in notices[0][2]
+    assert "Turn off: routines_disable" in notices[0][2]
+    assert (await core.call("claude", "routines_activate", args))["status"] == "already_done"
+    assert len(notices) == 1
+    fake.row("light-1")["category"] = "thermostat"
+    fake.push("c-motion", True)
+    await until(
+        lambda: (
+            core.routines.store.runs(proposal["routine"])
+            and core.routines.store.runs(proposal["routine"])[0]["status"] == "failed"
+        )
+    )
+    assert not fake.writes
+    run = core.routines.store.runs(proposal["routine"])[0]
+    assert "owner_required" in run["error"]
+    step = core.routines.store.steps(run["run_id"])[0]
+    assert step["output"]["failed_accessory"] == "light-1"
+
+
+@pytest.mark.parametrize("changed_actions", [None, [{"accessoryId": "garage-1"}]])
+async def test_self_activated_scene_rechecks_current_membership(home, changed_actions):
+    from .conftest import change_policy
+
+    core, fake = home
+    fake.scenes[0]["actions"] = [{"accessoryId": "light-1"}]
+    await core.routines.refresh_index()
+    change_policy(
+        core.config, lambda p: p["clients"]["claude"]["scopes"].append("routines:activate")
+    )
+    proposal = await core.call(
+        "claude",
+        "routines_propose",
+        {"yaml": "routine: home.movie\ntriggers: [manual]\nsteps: [{home.scene: Movie}]\n"},
+    )
+    args = proposal["request_approval"]
+    assert proposal["risk"]["level"] == "low"
+    assert (await core.call("claude", "routines_activate", args))["status"] == "approved"
+    first = await core.call("claude", "routines_run", {"routine": args["routine"]})
+    await until(lambda: core.routines.store.run(first["run_id"])["status"] == "succeeded")
+    assert len(fake.writes) == 1
+
+    if changed_actions is None:
+        del fake.scenes[0]["actions"]
+    else:
+        fake.scenes[0]["actions"] = changed_actions
+    second = await core.call("claude", "routines_run", {"routine": args["routine"]})
+    await until(lambda: core.routines.store.run(second["run_id"])["status"] == "failed")
+    assert "owner_required" in core.routines.store.run(second["run_id"])["error"]
+    assert len(fake.writes) == 1

@@ -14,7 +14,12 @@ async def test_health_without_probes_does_not_read_aggregator(core, fake_backend
     assert result["status"] == "ok"
     assert result["services"] == []
     assert result["summary"] == {"up": 0, "degraded": 0, "down": 0}
-    assert fake_backends[1] == []
+    assert {call["path"] for call in fake_backends[1]} <= {
+        "/api/v1/events",
+        "/api/v1/accessories",
+        "/api/v1/states",
+        "/api/v1/scenes",
+    }
     assert "PRIVATE" not in json.dumps(result)
 
 

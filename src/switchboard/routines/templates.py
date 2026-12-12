@@ -16,6 +16,8 @@ def has_template(value):
 
 
 def lookup(context, path):
+    if path == "var":
+        return None
     value = context
     for part in path.split("."):
         if isinstance(value, dict) and part in value:
@@ -41,3 +43,15 @@ def render(value, context):
     if isinstance(value, list):
         return [render(v, context) for v in value]
     return value
+
+
+def fields(value):
+    """Every dotted field used by a template."""
+    if isinstance(value, str):
+        yield from (match.group(1) for match in FIELD.finditer(value))
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from fields(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from fields(item)

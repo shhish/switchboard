@@ -79,6 +79,38 @@ def number(value):
         return None
 
 
+CLOUD_AMOUNTS = {"CLR": 0, "SKC": 0, "FEW": 20, "SCT": 40, "BKN": 75, "OVC": 100, "VV": 100}
+
+
+def cloud_cover(props):
+    layers = props.get("cloudLayers")
+    if isinstance(layers, list) and layers:
+        return max(
+            (
+                CLOUD_AMOUNTS[layer["amount"]]
+                for layer in layers
+                if isinstance(layer, dict)
+                and isinstance(layer.get("amount"), str)
+                and layer["amount"] in CLOUD_AMOUNTS
+            ),
+            default=None,
+        )
+    description = props.get("textDescription")
+    if not isinstance(description, str):
+        return None
+    for pattern, percent in (
+        ("overcast|fog|rain|snow|drizzle", 100),
+        ("mostly cloudy", 75),
+        ("partly cloudy", 40),
+        ("cloudy", 100),
+        ("mostly clear|fair", 15),
+        ("clear", 0),
+    ):
+        if re.search(rf"\b(?:{pattern})\b", description, re.IGNORECASE):
+            return percent
+    return None
+
+
 def quantity(value, unit):
     if not isinstance(value, dict) or number(value.get("value")) is None:
         return None
@@ -277,6 +309,7 @@ class NWS:
             "feels_like_f": fahrenheit(feels),
             "feels_like_c": round(feels, 1) if feels is not None else None,
             "conditions": text(props.get("textDescription")),
+            "cloud_cover_percent": cloud_cover(props),
             "humidity_percent": quantity(props.get("relativeHumidity"), "%"),
             "wind_mph": round(wind, 1)
             if (wind := quantity(props.get("windSpeed"), "mph")) is not None

@@ -432,7 +432,7 @@ async def test_signin_action_and_phone_denial(board_api):
     assert result["status"] == "ok", result
     assert oauth.request(row["id"])["status"] == "approved"
     # Replaying or editing the action cannot approve a second grant.
-    assert apply_action(core, ask["ask_id"], spec["action"])["result"] == "failed"
+    assert (await apply_action(core, ask["ask_id"], spec["action"]))["result"] == "failed"
     row = oauth.authorize(args(registration(oauth)))
     await oauth.ask(row)
     ask_id = oauth.request(row["id"])["ask_id"]
@@ -453,7 +453,7 @@ async def test_action_expiry_and_withdrawal(board_api):
     ask_id = oauth.request(row["id"])["ask_id"]
     action = json.loads(core.board.ask_row(ask_id)["spec"])["action"]
     now[0] += 301
-    assert apply_action(core, ask_id, action)["result"] == "failed"
+    assert (await apply_action(core, ask_id, action))["result"] == "failed"
     assert not oauth.listing()["grants"]
     row = oauth.authorize(args(registration(oauth)))
     await oauth.ask(row)

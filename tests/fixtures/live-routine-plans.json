@@ -1,0 +1,44 @@
+{
+  "fixture": {
+    "model": "5b8934bcc3c68ef57a8333425703415f3bc2858543f2d35b9dfe370a31b15200",
+    "routines": {
+      "home.bathroom_humidity_fan": "15e61b52e669f104cd16fccf3a444bdc8f0de2b447c655bcff8886939a9322d7",
+      "home.bedroom_bathroom_lights": "382b3d9b48c5031ecf61143679574833dee6c20d62b7b0e3912d54e32bf96497",
+      "home.closet_light": "8447e4ecc5db4db5139348e15a10dcbc3211e242e6ed52e5226e4cdf39221ca3",
+      "home.door_watch": "7e54cc6a2fe5827b06772529ebe61485ef02c14fb7749c1a3f02623a71241c05",
+      "home.doorbell_foyer": "78e019ed3a0fb74168d22b5bdbfa02a0c24d7eda273165ee6889c92c01057501",
+      "home.evening_scene": "891a3a3ce3280a6d6932aad8e8b176450e8ffd6c12680e84edac9eaa1411d6d9",
+      "home.foyer_lights": "b4632d025b069090291a88f7573a06efb3f766805a9bb9738107797687edb7b3",
+      "home.kitchen_lights": "c02e3ef18202a60ea64c2ed93f66c50b1311f6090d9d7df8c03b03351ac4510d",
+      "home.night_check": "1aaf21b8b53527185d7e1133287eeff3334a355f5e80b631df457d23317c73c2",
+      "home.office_bathroom_lights": "3997dacd1f54a3fae50790bc0cfe2f5e4321b9151597bb35471b578646c58f91",
+      "home.office_lights": "1eb90fe87b5fcf7c22b1ab2cf96e3948b5a26c0f154e1ec04da7a5563090fe87",
+      "home.presence_nudge": "f476563d767e253b6d3ecc27e2cd2d7fcfdb0d2a8c7557f660ad9e7e67c39468",
+      "home.presence_return": "3b78a96c0f0963b47deacdc944612346009163d8c6d94f35206f4f699a5d7e47",
+      "home.sleep_mode": "2289ea83b8ec0460fa301520ae404e2e6ba19c7b829a56dbbaecdf22a9aa0898",
+      "home.temperature_guard": "f1169cabcad85776e87e9b3bc0ecc6ea40b3f5f5a4a77589834e82682132744a",
+      "home.tv_back_lamps": "2595540a166dc3ba6d0b8e337b0a100c26f8bb79370843b561c923b9e943deee"
+    }
+  },
+  "live": {
+    "model": "50bf8899ace0b8e2467b425042953269970dcc9b6f9475ef968d4f1cbea99ddc",
+    "routines": {
+      "home.bathroom_humidity_fan": "eb0b4ba3c26b10c49757d74d761f5dc5dfda7a74dff97e3c3183278de5038c40",
+      "home.bedroom_bathroom_lights": "e3846702f06c9a0d3375a1b031c52c1e963447ba2ae9c4246aef9f3b45184120",
+      "home.closet_light": "5d18569334975e68bb4cfd1a4d1031aac7da737f6ca7a87640534368e22bd966",
+      "home.door_watch": "9a471bc6fc810409ec3899fb0fa6b1dccb8a4c7ec8d8d76f0e301de4e43fc8c3",
+      "home.doorbell_foyer": "6b296b0022873b49bcb17de250f6e5701eae53e4af9ce8caa5396dc90ad379c2",
+      "home.evening_scene": "d8111bf6cccd3ce9825d5b7f13c5cc6e1080407f83897527172ea144279758eb",
+      "home.foyer_lights": "9cd0d47a70542b4d03126653a084013d4744b397f6226604115f6fae113b2cff",
+      "home.kitchen_lights": "ec7eca18f5beb23e5b706e67d69f8fd4e7afbeab584aaf25bcb5158e356c639b",
+      "home.night_check": "c8c14df74c9a0926b562113f9befeda620301d667e5f670c68380cfba48a90cf",
+      "home.office_bathroom_lights": "ee45db008d158da782529ad64fd614449c9b6318d0cfda8744877060a8bb1138",
+      "home.office_lights": "8bb6824acc85b0b9b6aa01487b618a291a6ba44f2e8e84297d36fef10419e9e1",
+      "home.presence_nudge": "b10c16dd867c90f43e4c03877b3ec84eaf70e838326c8ae0cd040f7593266218",
+      "home.presence_return": "5d0557ce56f8cda07279e71e6d8670d0999ae383caaa349a591d166580ee71d5",
+      "home.sleep_mode": "d54c29c295b3bdc3627e9204e1e23294d3b430ac627dede57bbaabb4b47dd60e",
+      "home.temperature_guard": "5c5c030b69ec3415f3e495f1adbaa134d2178bd6d10392a073d9037bd561a352",
+      "home.tv_back_lamps": "de1714787f926b99690e2aa42e106b64b4e53d8fced56e9bdaa72e181fc63921"
+    }
+  }
+}

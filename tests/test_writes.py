@@ -3,6 +3,7 @@
 import asyncio
 import json
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 import yaml
@@ -15,7 +16,7 @@ from .conftest import change_policy, domain_payload, running_app
 
 
 @pytest.fixture
-async def writes(config):
+async def writes(config, monkeypatch):
     for name, value in (("read", "fake-read"), ("control", "fake-control"), ("key", "fake-key")):
         path = config.config_dir / name
         path.write_text(value)
@@ -115,6 +116,8 @@ async def writes(config):
             url=url, enabled=True, api_key_file=str(config.config_dir / "key")
         )
         core = Core(config)
+        # Isolate direct writes and denials from the routine engine's HomeRelay reads.
+        monkeypatch.setattr(core.routines, "start", AsyncMock())
         await core.start()
         try:
             yield core, state, calls

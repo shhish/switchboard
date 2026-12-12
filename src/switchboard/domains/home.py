@@ -1,11 +1,23 @@
 """HomeRelay reads and policy-gated controls with separate credentials."""
 
+import base64
+import json
+from hashlib import sha256
 from urllib.parse import quote
 
 from ..errors import CapabilityError
+from ..execution import ROUTINE_CAUSE, ROUTINE_LOW_RISK, ROUTINE_WRITE, Execution, ulid
+from ..memory import CALL_CONTEXT
 from ..memory_subjects import MemorySubject
+from ..routines.engine import StepFailed
+from ..routines.evaluate import Unresolved
+from ..routines.journal import REPLAY_ACTOR, journal_guard
+from ..routines.language import HOUSE_NAME
+from ..routines.risk import low_risk_accessory, scene_action_target
+from ..routines.validator import state_id
 from ..schema import obj, string
 from .common import array, output, pick, require_one, selected
+from .routines import engine
 
 SAFE_TYPES = {
     "lightbulb",
@@ -146,10 +158,16 @@ def set_preflight(core, client, args):
         )
 
 
+def check_routine_risk(row):
+    if ROUTINE_LOW_RISK.get() and not low_risk_accessory(row):
+        raise CapabilityError("owner_required", "The routine target now needs owner review")
+
+
 async def set_accessory(core, client, args, secure):
     set_preflight(core, client, args)
     action = args["action"]
     row = await read_accessory(core, args["accessory_id"])
+    check_routine_risk(row)
     check_accessory(core, row, secure)
     path = "/accessories/" + path_id(row["id"])
     if action == "set":
@@ -204,9 +222,53 @@ async def set_accessory(core, client, args, secure):
         payload = {} if action == "toggle" else {"on": action == "on"}
         method = "POST"
     cap = "home_set_secure" if secure else "home_set"
-    core.policy.require(client, core.registry.capabilities[cap])
-    check_accessory(core, row, secure)
-    data = await core.backends.request("home", path, payload=payload, method=method)
+    replay = core.routines.replay if core.routines is not None else None
+    is_replay = ROUTINE_CAUSE.get() == REPLAY_ACTOR
+
+    async def send():
+        core.policy.require(client, core.registry.capabilities[cap])
+        check_accessory(core, row, secure)
+        if is_replay:
+            if not replay or action != "set" or not replay.permits_write(row, matches[0]["id"]):
+                raise CapabilityError("replay_stopped", "Vacation replay conditions changed")
+            # The snapshot used by dispatch must follow any issued cleanup write we waited on.
+            current = await read_accessory(core, row["id"])
+            cid = matches[0]["id"]
+            if not replay.permits_write(current, cid):
+                raise CapabilityError("replay_stopped", "Vacation replay conditions changed")
+            check_routine_risk(current)
+            check_accessory(core, current, secure)
+            if not replay.guard(current, cid, payload["value"]):
+                raise CapabilityError(
+                    "replay_state_changed", "Replay no longer owns the light state"
+                )
+        elif replay and replay.active():
+            replay.forget_light(row["id"])
+        index = core.routines.index if core.routines is not None else None
+        cid = matches[0]["id"] if action == "set" else None
+        char = index.chars.get(cid) if index is not None else None
+        epoch = char["reachability_epoch"] if char else None
+        receipt = None
+        writer = ROUTINE_WRITE.get()
+        if index is not None and writer and not is_replay:
+            with journal_guard("capture a routine write"):
+                receipt = core.routines.prepare_write_receipt(*writer, args)
+        reply = await core.backends.request("home", path, payload=payload, method=method)
+        if char and isinstance(reply, dict) and reply.get("id") == cid:
+            value = reply.get("value", payload["value"])
+            index.write_ack(cid, value, epoch, int(core.routines.clock() * 1000))
+            if writer and not is_replay:
+                with journal_guard("record an accepted routine write for echo matching"):
+                    core.routines.remember_echo_write(row["id"], char, value, ROUTINE_CAUSE.get())
+        if receipt and isinstance(reply, dict) and reply.get("id") == (cid or row["id"]):
+            with journal_guard("record a routine write"), core.routines.store.db:
+                receipt()
+        return reply
+
+    if core.routines is None:
+        data = await send()
+    else:
+        data = await core.routines.dispatch_home_write((row["id"],), send)
     if action == "set":
         if not isinstance(data, dict) or data.get("id") != matches[0]["id"]:
             raise CapabilityError("backend_invalid", "home: invalid characteristic receipt")
@@ -225,7 +287,7 @@ async def set_accessory(core, client, args, secure):
 async def run_scene(core, client, args, secure):
     identifier = args["scene_id"]
     path_id(identifier)
-    scenes = await core.backends.get("home", "/scenes")
+    scenes = await core.backends.home_scenes()
     if not isinstance(scenes, list):
         raise CapabilityError("backend_invalid", "home: invalid scenes response")
     matches = [row for row in scenes if isinstance(row, dict) and row.get("id") == identifier]
@@ -234,35 +296,68 @@ async def run_scene(core, client, args, secure):
     scene = matches[0]
     actions = scene.get("actions")
     targets = []
+    if ROUTINE_LOW_RISK.get() and not isinstance(actions, list):
+        raise CapabilityError("owner_required", "The routine scene now needs owner review")
     if "actions" in scene:
         if not isinstance(actions, list):
             raise CapabilityError("backend_invalid", "home: invalid scene actions")
         for action in actions:
-            target = (
-                action.get("accessory_id", action.get("accessoryId"))
-                if isinstance(action, dict)
-                else None
-            )
-            if not isinstance(target, str) or not target:
+            target = scene_action_target(action)
+            if target is None:
                 raise CapabilityError(
                     "backend_invalid", "home: scene action has no stable accessory ID"
                 )
             row = await read_accessory(core, target)
+            check_routine_risk(row)
             if classify(row) and not secure:
                 raise CapabilityError(
                     "secure_required", "Sensitive scene; use home_run_scene_secure"
                 )
             targets.append(row)
     cap = "home_run_scene_secure" if secure else "home_run_scene"
-    core.policy.require(client, core.registry.capabilities[cap])
-    core.policy.require_home("scenes", identifier, secure=secure, opaque="actions" not in scene)
-    for row in targets:
-        check_accessory(core, row, secure)
-    data = await core.backends.request(
-        "home", "/scenes/" + path_id(identifier) + "/run", payload={}
-    )
+    cause = ROUTINE_CAUSE.set(ROUTINE_CAUSE.get() or f"apple-scene:{ulid()}")
+    try:
+
+        async def send():
+            core.policy.require(client, core.registry.capabilities[cap])
+            core.policy.require_home(
+                "scenes", identifier, secure=secure, opaque="actions" not in scene
+            )
+            for row in targets:
+                check_accessory(core, row, secure)
+            if core.routines and core.routines.replay.active():
+                replay = core.routines.replay
+                affected = (
+                    (row["id"] for row in targets)
+                    if isinstance(actions, list)
+                    else replay.owned_ids()
+                )
+                for aid in affected:
+                    replay.forget_light(aid)
+            return await core.backends.request(
+                "home", "/scenes/" + path_id(identifier) + "/run", payload={}
+            )
+
+        if core.routines is None:
+            data = await send()
+        else:
+            target_ids = [row["id"] for row in targets] if isinstance(actions, list) else [None]
+            data = await core.routines.dispatch_home_write(target_ids, send)
+    finally:
+        ROUTINE_CAUSE.reset(cause)
     if not isinstance(data, dict) or data.get("id") != identifier:
         raise CapabilityError("backend_invalid", "home: invalid scene receipt")
+    if eng := getattr(core, "routines", None):
+        rooms = set()
+        for row in targets:
+            cached = eng.index.accessories.get(row["id"], {})
+            rooms.add(
+                (
+                    row.get("home") or cached.get("home", ""),
+                    row.get("room") or cached.get("room", ""),
+                )
+            )
+        eng.scene_engine.end_rooms(rooms)
     return {
         "status": "ok",
         "scene": pick(data, ("id", "name", "home", "kind")),
@@ -346,11 +441,116 @@ HOME = obj(
     {
         **selected(("id", "name"))["properties"],
         "counts": obj({key: {"type": "integer"} for key in ("rooms", "accessories", "scenes")}),
+        "matched_accessories": {"type": "integer"},
         "rooms": array(selected(("id", "name", "home"))),
         "accessories": array(ACCESSORY),
         "scenes": array(SCENE),
     }
 )
+
+
+HOME_FILTERS = ("room", "category", "name")
+HOME_PAGE_SIZE = 150
+ENGINE_SCENE = {**string(64), "pattern": f"^{HOUSE_NAME.pattern}$"}
+
+
+def inventory_cursor(key, filter_id):
+    return base64.urlsafe_b64encode(json.dumps([filter_id, *key]).encode()).decode()
+
+
+def decode_inventory_cursor(cursor, filter_id):
+    if cursor is None:
+        return (-1, "", "", -1, -1)
+    try:
+        digest, rank, home, item, home_index, item_index = json.loads(
+            base64.b64decode(cursor, altchars=b"-_", validate=True)
+        )
+        if (
+            digest == filter_id
+            and type(rank) is int
+            and 0 <= rank <= 3
+            and isinstance(home, str)
+            and isinstance(item, str)
+            and type(home_index) is int
+            and home_index >= 0
+            and type(item_index) is int
+            and item_index >= 0
+        ):
+            return rank, home, item, home_index, item_index
+    except (ValueError, TypeError):
+        pass
+    raise CapabilityError("invalid_arguments", "Use the home_list cursor with the same filters")
+
+
+def inventory_row(row, keys):
+    if not isinstance(row, dict) or any(
+        type(value) is not (bool if key == "reachable" else str)
+        for key in keys
+        if (value := row.get(key)) is not None
+    ):
+        raise CapabilityError("backend_invalid", "home: invalid inventory record")
+    return pick(row, keys)
+
+
+def inventory_page(homes, args):
+    if not isinstance(homes, list):
+        raise CapabilityError("backend_invalid", "home: invalid inventory")
+    filters = {key: args[key].strip().casefold() for key in HOME_FILTERS if key in args}
+    filter_id = sha256(json.dumps(filters, sort_keys=True).encode()).hexdigest()[:16]
+    cursor = decode_inventory_cursor(args.get("cursor"), filter_id)
+    fields = {
+        "accessories": ("id", "name", "room", "category", "reachable"),
+        "rooms": ("id", "name", "home"),
+        "scenes": ("id", "name", "home", "kind"),
+    }
+    groups, entries = {}, []
+    for home_index, home in enumerate(homes):
+        info = inventory_row(home, ("id", "name"))
+        key = home.get("id") or home.get("name") or ""
+        group = groups[home_index] = {**info, **{kind: [] for kind in fields}, "counts": {}}
+        initial_size = len(entries)
+        for rank, (kind, keys) in enumerate(fields.items(), 1):
+            rows = home.get(kind, [])
+            if not isinstance(rows, list):
+                raise CapabilityError("backend_invalid", "home: invalid inventory list")
+            group["counts"][kind] = len(rows)
+            matched = 0
+            for item_index, row in enumerate(rows):
+                item = inventory_row(row, keys)
+                if kind == "accessories" and not all(
+                    value in (row.get(field) or "").casefold()
+                    if field == "name"
+                    else value == (row.get(field) or "").casefold()
+                    for field, value in filters.items()
+                ):
+                    continue
+                matched += 1
+                entry_key = (
+                    rank,
+                    key,
+                    row.get("id") or row.get("name") or "",
+                    home_index,
+                    item_index,
+                )
+                entries.append((entry_key, kind, item))
+            if kind == "accessories":
+                group["matched_accessories"] = matched
+        if len(entries) == initial_size:
+            entries.append(((0, key, "", home_index, 0), None, None))
+    page = sorted((entry for entry in entries if entry[0] > cursor), key=lambda entry: entry[0])
+    result = {}
+    for (_, _, _, home_index, _), kind, row in page[:HOME_PAGE_SIZE]:
+        group = result.setdefault(home_index, groups[home_index])
+        if kind:
+            group[kind].append(row)
+    truncated = len(page) > HOME_PAGE_SIZE
+    return {
+        "status": "ok",
+        "homes": list(result.values()),
+        "total_homes": len(homes),
+        "truncated": truncated,
+        "cursor": inventory_cursor(page[HOME_PAGE_SIZE - 1][0], filter_id) if truncated else None,
+    }
 
 
 def register(registry):
@@ -461,13 +661,18 @@ def register(registry):
     @registry.declare(
         "home_list",
         "List home",
-        "Apple Home homes, rooms, accessories and scenes. Use when finding lights, rooms, "
-        "accessories or scenes. Requires Home read access. Returns bounded HomeRelay names and "
-        "stable IDs.",
+        "Apple Home inventory. Use when finding homes, rooms, lights, other accessories or "
+        "scenes. Requires Home read access. Accepts room and category filters, a name search "
+        "and a cursor. Returns compact records, stable IDs, counts and a cursor for more.",
+        obj({**{key: string(200) for key in HOME_FILTERS}, "cursor": string(800)}),
         scope="home:read",
         service="home",
+        max_result_chars=180_000,
         output_schema=output(
-            homes=array(HOME), total_homes={"type": "integer"}, truncated={"type": "boolean"}
+            homes=array(HOME),
+            total_homes={"type": "integer"},
+            truncated={"type": "boolean"},
+            cursor={"type": ["string", "null"]},
         ),
         memory=MemorySubject(
             "home",
@@ -476,29 +681,162 @@ def register(registry):
     )
     async def list_home(core, client, args):
         homes = await core.backends.get("home", "/snapshot", params={"compact": "1"})
-        result = []
-        truncated = len(homes) > 5
-        for row in homes[:5]:
-            item = pick(row, ("id", "name"))
-            item["counts"] = {
-                key: len(row.get(key, [])) for key in ("rooms", "accessories", "scenes")
-            }
-            item["rooms"] = [
-                pick(room, ("id", "name", "home")) for room in row.get("rooms", [])[:30]
-            ]
-            item["accessories"] = [
-                pick(a, ("id", "name", "room", "category", "reachable"))
-                for a in row.get("accessories", [])[:50]
-            ]
-            item["scenes"] = [
-                pick(scene, ("id", "name", "home", "kind")) for scene in row.get("scenes", [])[:30]
-            ]
-            truncated |= any(
-                item["counts"][key] > limit
-                for key, limit in (("rooms", 30), ("accessories", 50), ("scenes", 30))
+        return inventory_page(homes, args)
+
+    @registry.declare(
+        "home_scenes",
+        "List home scenes",
+        "Engine scenes and Apple Home scenes. Use when checking current variants, targets, "
+        "adaptive follow, coverage or sync. Requires Home read access. Returns both inventories "
+        "with detailed actions and flags Apple Home scenes managed by the engine.",
+        obj(),
+        scope="home:read",
+        service="home",
+        max_result_chars=500_000,
+        output_schema=output(
+            scenes=array(),
+            apple_scenes=array(),
+            uncovered_lights=array(),
+            problems=array({"type": "string"}),
+        ),
+        memory=MemorySubject("home", result_paths=("scenes[].scene", "apple_scenes[].name")),
+    )
+    async def list_scenes(core, client, args):
+        eng = engine(core)
+        if not eng.index_ready:
+            await eng.refresh_index()
+        if not eng.index_ready:
+            raise CapabilityError("home_unavailable", "HomeRelay inventory is unavailable")
+        eng.expire_house()
+        apple = await core.backends.home_scenes()
+        runtime = eng.scene_engine
+        report = runtime.report(
+            eng.house.model, eng.index, eng.house.values(), apple=apple, runtime=True
+        )
+        managed = {
+            row["id"]
+            for scene in report["scenes"]
+            if scene["sync_to_home"]
+            and not scene["sync_suspended"]
+            and (row := runtime.sync_state(scene["scene"]))
+            and row["label"] == scene["label"]
+        }
+        return {
+            "status": "ok",
+            **report,
+            "apple_scenes": [
+                {
+                    **pick(row, ("id", "name", "home", "kind")),
+                    "actions": row.get("actions"),
+                    "engine_managed": row.get("id") in managed,
+                }
+                for row in apple
+            ],
+        }
+
+    async def apply_engine_scene(core, client, args, *, undo=False):
+        core.policy.require_scope(client, "home:control")
+        eng = engine(core)
+        if not eng.index_ready:
+            await eng.refresh_index()
+        ctx = CALL_CONTEXT.get() or Execution.new()
+        run = version = None
+        cause = ROUTINE_CAUSE.get()
+        if cause and cause.startswith("routine:"):
+            run = eng.store.run(cause.removeprefix("routine:"))
+            version = eng.current_run_version(run) if run else None
+            if version is None or version["author"] != client:
+                raise CapabilityError("blocked", "The routine version is no longer active")
+            if (fence := ROUTINE_WRITE.get()) and fence[0]["run_id"] == run["run_id"]:
+                run = fence[0]
+        try:
+            return await eng.scene_engine.run(
+                args["scene"],
+                client,
+                ctx,
+                undo=undo,
+                toggle=args.get("toggle", False),
+                run=run,
+                version=version,
             )
-            result.append(item)
-        return {"status": "ok", "homes": result, "total_homes": len(homes), "truncated": truncated}
+        except StepFailed as exc:
+            raise CapabilityError(exc.code, str(exc)) from None
+
+    scene_result = output(
+        scene=ENGINE_SCENE,
+        mode={"enum": ["run", "undo", "toggle_restore"]},
+        snapshot_id={"type": ["integer", "null"]},
+        device_count={"type": "integer"},
+        missing_characteristics=array(string()),
+        applied=array(string()),
+        skipped=array(string()),
+        interrupted=array(string()),
+    )
+
+    @registry.declare(
+        "home_scene_run",
+        "Run an engine scene",
+        "Engine scene with snapshot and optional toggle. Use when setting the current room "
+        "looks or toggling back to the previous state. Requires routines:run, home:control and "
+        "a low-risk scene. Returns the snapshot ID and applied, skipped, and interrupted devices.",
+        obj({"scene": ENGINE_SCENE, "toggle": {"type": "boolean"}}, ("scene",)),
+        scope="routines:run",
+        service="home",
+        tier="write",
+        idempotent=False,
+        timeout_s=60,
+        output_schema=scene_result,
+        memory=MemorySubject("home", arg_keys=("scene",)),
+    )
+    async def run_engine_scene(core, client, args):
+        return await apply_engine_scene(core, client, args)
+
+    @registry.declare(
+        "home_scene_undo",
+        "Undo an engine scene",
+        "Engine scene snapshot restore. Use when undoing the last run of a scene. Requires "
+        "routines:run, home:control and a low-risk snapshot from the past seven days. Returns "
+        "the restored snapshot ID and applied, skipped, and interrupted devices.",
+        obj({"scene": ENGINE_SCENE}, ("scene",)),
+        scope="routines:run",
+        service="home",
+        tier="write",
+        idempotent=False,
+        timeout_s=60,
+        output_schema=scene_result,
+        memory=MemorySubject("home", arg_keys=("scene",)),
+    )
+    async def undo_engine_scene(core, client, args):
+        return await apply_engine_scene(core, client, args, undo=True)
+
+    @registry.declare(
+        "home_scene_sync_restore",
+        "Restore an Apple Home scene",
+        "Apple Home scene backup restore. Use when restoring a scene overwritten by Switchboard. "
+        "Requires routines:run and home:control, plus an engine scene key, Apple Home name or ID. "
+        "Returns the backup ID and suspends sync until the house model changes.",
+        obj({"scene": string(200)}, ("scene",)),
+        scope="routines:run",
+        service="home",
+        tier="write",
+        idempotent=True,
+        timeout_s=30,
+        output_schema=output(
+            scene=ENGINE_SCENE,
+            scene_id=string(200),
+            backup_id={"type": "integer"},
+            sync_suspended={"type": "boolean"},
+        ),
+        memory=MemorySubject("home", arg_keys=("scene",)),
+    )
+    async def restore_apple_scene(core, client, args):
+        core.policy.require_scope(client, "home:control")
+        eng = engine(core)
+        if ROUTINE_CAUSE.get():
+            raise CapabilityError("blocked", "Restore scene sync directly from the tool")
+        if not eng.index_ready:
+            await eng.refresh_index()
+        return await eng.scene_engine.restore_sync(args["scene"], client)
 
     @registry.declare(
         "home_get",
@@ -592,9 +930,24 @@ def register(registry):
     )
     async def set_state(core, client, args):
         check_pause_state(client, args["state"])
-        data = await core.backends.request(
-            "home", "/states/" + path_id(args["state"]), payload={"on": args["on"]}, method="PUT"
-        )
+
+        async def send():
+            return await core.backends.request(
+                "home",
+                "/states/" + path_id(args["state"]),
+                payload={"on": args["on"]},
+                method="PUT",
+            )
+
+        if core.routines is None:
+            data = await send()
+        else:
+            ref = args["state"]
+            try:
+                ref = state_id(core.routines.index, ref)
+            except Unresolved:
+                pass  # The State API can still resolve a name missing from the index.
+            data = await core.routines.dispatch_home_write((f"state:{ref}",), send)
         return {"status": "ok", "state": state(data)}
 
     @registry.declare(

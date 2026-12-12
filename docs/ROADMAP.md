@@ -5,6 +5,81 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Apple Music library and playback (2026-12-12)
+
+- [x] Python `music_*` tools for reports, search, playlists, track updates, artwork
+  and playback over the signed helper. Library and artwork scans are cached in
+  memory. Playlist and library deletion use one-time approval; audit hashes
+  private search terms, IDs, names and paths.
+- [ ] Deploy the matching native helper and verify Automation and library reads
+  after the owner enables the backend and its separate Music scopes.
+
+## Dog walks and window advice (2026-12-09)
+
+- [x] Log likely walks from the lock and foyer timeline, with manual entries
+  and confidence feedback. Summarize completed walks in the daily digest.
+- [x] Send overdue and rain reminders in Home mode and a daily missed-sitter
+  alert in Vacation mode. Walks leave presence and house mode unchanged.
+- [x] Offer opt-in window advice from indoor temperature and NWS conditions.
+  Use sustained cooling, a warm close threshold and daily limits.
+- [x] Require a provenance-bearing lock report and continuous coverage for sitter
+  alerts, and observed indoor reports for window advice. Start window close dwell
+  at confirmed open delivery and record walk IDs in each digest.
+- [x] Run advisor checks and walk storage in the background. Decide notice
+  eligibility at creation and queue notices through routine notifications.
+  Omit expired notices when building the digest.
+- Calibration used a read-only journal sample on December 9. All five unlock
+  targets had a relock target 1.7–2.8 seconds later and a foyer occupancy onset
+  1.5–2.7 seconds later. Raw motion and physical lock state were absent
+  from the sampled journal. The sample supplied timing evidence without
+  confirming any walks or physical lock direction. HomeRelay history fills
+  those missing signals where available.
+
+## Workflow language, home notifications and vacation replay (2026-12-08)
+
+- [x] Workflows support device toggles and relative levels, ordered branches,
+  clock and sun waits, bounded conditional loops, cleanup and runtime limits.
+  Re-enable keeps the disabled version and uses the current activation policy.
+- [x] Home notifications support urgent delivery, quiet hours, cooldowns
+  and a daily digest with a 30-day notification history.
+- [x] Vacation mode replays lighting sessions from a typical evening. Preview
+  the schedule and follow its decisions in the journal. Replay preserves
+  session order, skips missed writes after a restart and leaves newer light
+  changes alone.
+- [x] Relative and toggle writes save absolute targets before execution. Cleanup
+  has a separate deadline and yields to newer runs. A circuit breaker disable
+  requires a one-tap approval against the exact version.
+- [ ] Add Homeyy controls for the new workflow steps, notification history and
+  replay preview.
+
+## Room occupancy evidence and person presence (2026-12-08)
+
+- [x] Opt-in room occupancy combines weekday and weekend rhythms, sensor reports,
+  and manual light or switch changes. A stuck detection opens a Home issue.
+- [x] A configurable person-home variable gates motion while away and journals
+  dog activity. Manual room holds survive restarts and end when the person leaves.
+
+## Home journal, rhythms and learning (2026-12-07)
+
+- [x] The home journal records attributed HomeRelay changes, occupancy sessions,
+  house events and variables, routine outcomes, overrides and issue transitions.
+  Switchboard keeps detail for 24 months and compacts older rows into monthly totals.
+- [x] Nightly statistics compute weekday and weekend occupancy rhythms, typical
+  routine times and suggestions with journal evidence. Silent occupancy sensors
+  appear in Home issues. Suggested changes use the existing policy and approval paths.
+- [ ] Surface activity, room rhythms and suggestion feedback in Homeyy.
+
+## Home routine activation and issues (2026-12-07)
+
+- [x] Pending routine and house model versions can be approved with one Server
+  app tap. Owner-level routine proposals file a Slate ask automatically.
+- [x] The owner can grant `routines:activate` for low-risk versions. Switchboard
+  records who activated each version, notifies the owner and checks write targets
+  again at runtime.
+- [x] The Home issues list tracks batteries, reachability, missing state and
+  routine failures alongside manual reports. Automatic issues resolve on
+  recovery and battery notifications are limited to one per week per accessory.
+
 ## Agent presence and coordination (2026-12-06)
 
 - [x] Claude Code and Codex session hooks register and refresh presence, show
@@ -102,6 +177,15 @@ secret provisioning, tunnel switch or backend mutation is part of this build.
   stable IDs, allow_all_safe plus deny lists; secure variants require explicit
   secure IDs and approval. Thermostats use safe control scope. Opaque scene contents
   cannot be classified; owner scene review and live write verification remain.
+- [x] Engine-owned room scenes with variants, dusk curves and settings, coverage
+  issues, journal snapshots and undo. Workflows run scenes through policy-checked
+  device writes. HomeRelay projects current looks into Apple Home, and
+  `home_list` supports filtered pages over the complete inventory. Existing
+  Apple Home scenes require low-risk, allowlisted actions and receive a backup
+  before their first edit. Restoring the backup suspends sync for that model.
+- [ ] HomeRelay identifies scenes it runs through its API. Verify direct Home app
+  and Siri scene attribution when HomeKit exposes enough information to identify
+  those runs.
 - [x] Native Swift 6 EventKit app, private same-UID socket, build/sign script and
   uninstalled GUI LaunchAgent template. Calendar/list discovery, 31-day native
   reads with IDs/due dates and truthful FrameServer fallback; allowlisted
@@ -316,6 +400,9 @@ profiles alongside; light evals (F) follow E.
   approval, executor with journal and restart resume, HomeRelay event stream with resume,
   device/held/reachability/time/every/sun/manual triggers. Plan:
   `docs/home-automation/PLAN.md` in the owner's workspace.
+- [x] House model (2026-12-07): hash-approved variables and named events, persisted values and
+  history, sensor occupancy holds, and periods with cloud-aware light boundaries. Routines can trigger
+  on and change these values or use setting references in waits and Home actions.
 - [ ] B1 events (Switchboard's own event log for routines' `event:` triggers), C2 (`ask`
   on the Orb, `wait_for`, `classify`), E1 tool profiles: see the design doc.
 

@@ -1619,7 +1619,7 @@ async def test_ask_action_second_apply_is_already(asks, tmp_path, action_type):
     assert result["ask"]["action"]["result"] == "already"
     assert file.stat() == identity
     stored = json.loads(core.board.ask_row(first["id"])["spec"])["action"]
-    assert apply_action(core, first["id"], stored)["result"] == "already"
+    assert (await apply_action(core, first["id"], stored))["result"] == "already"
     assert file.stat() == identity
     assert len(list(file.parent.glob(file.name + ".before-ask-*"))) == 1
 
@@ -1817,3 +1817,118 @@ def test_grant_summary_groups_clients_with_the_same_scopes():
         "Gives cortex elevate:read and elevate:pair; "
         "claude, codex and agy elevate:read and elevate:request"
     )
+
+
+async def test_grant_routine_activation_scope(asks):
+    core, _, _ = asks
+    action = {"type": "grant_scope", "client": "codex", "scope": "routines:activate"}
+    result = await create(asks, action=action)
+    assert result["ask"]["action"]["summary"] == "Gives codex the routines:activate permission"
+    assert result["ask"]["prompt"] == "Allow codex to activate low-risk routines?"
+    assert result["ask"]["destructive"] is False
+    assert not core.policy.allowed("codex", core.registry.capabilities["routines_activate"])
+    answered = await owner(asks, result["ask"]["id"], {"choice": ["yes"]})
+    assert answered["ask"]["action"]["result"] == "applied"
+    assert core.policy.allowed("codex", core.registry.capabilities["routines_activate"])
+
+
+TAP_ROUTINE = """
+routine: home.tap_test
+description: Send a reminder.
+triggers: [manual]
+steps: [{notify: Check the hall}]
+"""
+
+
+@pytest.fixture
+def routine_asks(asks):
+    change_policy(
+        asks[0].config,
+        lambda p: p["clients"]["codex"]["scopes"].extend(
+            ["routines:read", "routines:propose", "routines:activate"]
+        ),
+    )
+    return asks
+
+
+async def test_tap_approves_exact_version_and_records_owner(routine_asks):
+    core, _, _ = routine_asks
+    proposal = await core.call("codex", "routines_propose", {"yaml": TAP_ROUTINE})
+    args = {**proposal["request_approval"], "card": "project#1"}
+    ask = await core.call("codex", "routines_request_approval", args)
+    assert (await core.call("codex", "routines_request_approval", args))["ask_id"] == ask["ask_id"]
+    for mismatch in ({"routine": "home.wrong"}, {"hash": "0" * 64}):
+        invalid = await core.call("codex", "routines_request_approval", {**args, **mismatch})
+        assert invalid["error"]["code"] == "not_found"
+    asked = core.board.ask_object(core.board.ask_row(ask["ask_id"]))
+    assert asked["prompt"] == "Turn on home.tap_test v1?"
+    assert asked["destructive"] is False
+    assert asked["action"] == {
+        "type": "approve_routine",
+        "routine": "home.tap_test",
+        "hash": proposal["hash"],
+        "summary": "Turn on home.tap_test v1. Triggers: manual. Description: Send a reminder.",
+    }
+    denied = await core.call(
+        "codex", "board_answer", {"ask_id": ask["ask_id"], "answer": {"choice": ["yes"]}}
+    )
+    assert denied["error"]["code"] == "scope_denied"
+    answered = await owner(routine_asks, ask["ask_id"], {"choice": ["yes"]})
+    assert answered["ask"]["action"]["result"] == "applied"
+    (version,) = (await core.call("codex", "routines_list", {}))["routines"]
+    assert version["status"] == "active"
+    assert version["approved_by"] == "owner (Server app)"
+    invalid = await core.call("codex", "routines_request_approval", args)
+    assert invalid["error"]["code"] == "not_found"
+
+
+async def test_stale_tap_does_not_restore_a_retired_version(routine_asks):
+    core, _, _ = routine_asks
+    proposal = await core.call("codex", "routines_propose", {"yaml": TAP_ROUTINE})
+    ask = await core.call("codex", "routines_request_approval", proposal["request_approval"])
+    first = core.routines.store.approve(proposal["hash"], "owner")
+    core.routines.store.set_status(first["routine"], "disabled")
+    answered = await owner(routine_asks, ask["ask_id"], {"choice": ["yes"]})
+    assert answered["ask"]["action"]["result"] == "failed"
+    assert core.routines.store.version(hashed=proposal["hash"])["status"] == "disabled"
+
+
+async def test_owner_level_proposal_files_ask_and_self_activation_reuses_it(routine_asks):
+    core, _, _ = routine_asks
+    risky = TAP_ROUTINE.replace("notify: Check the hall", "call: {tool: home_list, args: {}}")
+    proposal = await core.call("codex", "routines_propose", {"yaml": risky})
+    hint = proposal["request_approval"]
+    assert proposal["risk"]["level"] == "owner"
+    assert hint["ask_id"]
+    denied = await core.call(
+        "codex", "routines_activate", {"routine": hint["routine"], "hash": hint["hash"]}
+    )
+    assert denied["status"] == "owner_required"
+    assert denied["outcome"] == "needs_approval"
+    assert denied["ask_id"] == hint["ask_id"]
+    assert "home_list" in denied["reasons"][0]
+    assert core.routines.store.version(hashed=proposal["hash"])["status"] == "proposed"
+
+
+@pytest.mark.parametrize("tap", [True, False])
+async def test_activate_house_model(routine_asks, tap):
+    core, _, _ = routine_asks
+    proposal = await core.call(
+        "codex",
+        "home_model_propose",
+        {
+            "yaml": "model: house.model\nvariables:\n"
+            "  guest: {label: Guest, type: switch, default: false}\n"
+        },
+    )
+    assert proposal["risk"]["level"] == "low"
+    hint = proposal["request_approval"]
+    assert hint["routine"] == "house.model"
+    if tap:
+        ask = await core.call("codex", "routines_request_approval", hint)
+        answered = await owner(routine_asks, ask["ask_id"], {"choice": ["yes"]})
+        assert answered["ask"]["action"]["result"] == "applied"
+    else:
+        activated = await core.call("codex", "routines_activate", hint)
+        assert activated["status"] == "approved", activated
+    assert core.routines.house.model["variables"]["guest"]["type"] == "switch"

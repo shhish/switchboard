@@ -118,6 +118,10 @@ Run:
 ## Operations
 
 - Run `sb doctor` for health and `scripts/deploy.sh --status` for releases.
+- The full suite runs once per change, in PR CI. Don't rerun it locally before pushing:
+  run the tests your change touches, then let CI do the rest. `deploy.sh` skips pytest
+  when `SWITCHBOARD_CI_STATUS_CMD` (private deploy.env) reports that CI passed on the
+  exact tree being deployed.
 - The signed native helper (`native/SwitchboardEventKit`) is a separate app. `deploy.sh`
   rebuilds and swaps it when its source tree differs from the installed one
   (`Contents/Resources/source-tree`), keeping the previous app as `.old`. A new helper

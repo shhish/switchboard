@@ -117,6 +117,19 @@ class EventKit:
                         "invalid_arguments": "Invalid Apple Notes request",
                         "timeout": "Apple Notes operation timed out",
                     }.get(code, "Apple Notes helper operation failed")
+                if self.backend == "music":
+                    message = {
+                        "unauthorized": (
+                            "Music Automation unavailable; owner must run sb music request-access"
+                        ),
+                        "not_found": "Apple Music resource not found",
+                        "resource_denied": "Music resource is protected or outside an allowed path",
+                        "invalid_arguments": "Invalid Apple Music request",
+                        "unsupported": "Music does not support this operation on the selected item",
+                        "timeout": "Music timed out; inspect reads before retrying a write",
+                    }.get(
+                        code, "Apple Music operation failed; inspect reads before retrying a write"
+                    )
                 if self.backend == "notes":
                     message = {
                         "unauthorized": (

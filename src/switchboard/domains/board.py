@@ -12,15 +12,49 @@ COLUMN = {"type": "string", "enum": list(COLUMNS)}
 CARD_REF = string(240)
 CARD_TITLE = {
     **string(70),
-    "description": "Name the work in at most 70 characters. Put the summary in body.",
+    "description": "Name the work in at most 70 characters.",
     "x-maxLengthHint": "put the rest in body",
 }
 CARD_BODY = {
     "type": "string",
     "maxLength": 8000,
-    "description": "At most 8000 characters. Lead with 1–3 short lines on what and why. "
-    "Put details after a blank line.",
+    "description": "At most 8000 characters. Add short context, a blank line, then details.",
     "x-maxLengthHint": "put the rest in a card comment",
+}
+CARD_SUMMARY = {**string(140), "description": "One line about the card or its current progress."}
+CARD_STEP = obj(
+    {"label": string(60), "state": {"type": "string", "enum": ["todo", "doing", "done"]}},
+    ("label", "state"),
+)
+CARD_STEPS = {**array(CARD_STEP), "maxItems": 10}
+CARD_LINKS = {
+    **array(
+        obj(
+            {
+                "label": string(40),
+                "url": {**string(2048), "description": "Absolute HTTP or HTTPS URL"},
+                "card": {**CARD_REF, "description": "Slate reference in repo#number form"},
+            },
+            ("label",),
+        )
+    ),
+    "maxItems": 6,
+}
+CARD_PROGRESS_INPUTS = {
+    "summary": CARD_SUMMARY,
+    "steps": {
+        **CARD_STEPS,
+        "description": "Replace the checklist. Use unique labels and at most one doing step.",
+    },
+    "step": {
+        **CARD_STEP,
+        "description": "Update by label or append. Applied after steps when both are supplied.",
+    },
+    "links": {
+        **CARD_LINKS,
+        "description": "One destination per link. Replace matching labels in place and append new "
+        "labels. Drop the oldest entries past six.",
+    },
 }
 ASK_PROMPT = {
     **string(120),
@@ -47,6 +81,7 @@ ACTION_TYPE = {
         "add_ask_media_root",
         "add_secret_destination",
         "run_as_root",
+        "approve_routine",
     ],
 }
 SECRET_STORE = {"type": "string", "enum": ["keychain", "file"]}
@@ -93,18 +128,25 @@ ACTION = obj(
         "manage": {"type": "string", "enum": ["add-key", "update-recipes", "update-helper"]},
         "key": ROOT_KEY,
         "handover": HANDOVER,
+        "routine": string(64),
+        "enable_token": string(26),
+        "reason": string(200),
+        "hash": {**string(64), "pattern": "^[0-9a-f]{64}$"},
     },
     ("type",),
 )
 ACTION["description"] = (
     "Confirm asks only. Owner yes applies a scope/picture-root/secret-destination change "
-    "or phone-signed root request; "
-    "Switchboard generates the summary and forces destructive confirmation."
+    "or routine approval, or sends a phone-signed root request. "
+    "Switchboard generates the summary. Routine activation and its single permission grant "
+    "use a one-tap confirmation."
 )
 ACTION_RESULT = obj(
     {
         "type": {"type": "string", "enum": [*ACTION_TYPE["enum"], "approve_signin"]},
         "summary": string(400000),
+        "routine": string(64),
+        "hash": {**string(64), "pattern": "^[0-9a-f]{64}$"},
         "sign_payload": string(524288),
         "kind": {
             "type": "string",
@@ -295,6 +337,10 @@ SUMMARY = {
     "last_note": NULL_TEXT,
     "last_actor": NULL_TEXT,
     "asks_open": {"type": "integer", "minimum": 0},
+    "summary": {"type": "string", "maxLength": CARD_SUMMARY["maxLength"]},
+    "summary_source": {"type": "string", "enum": ["stored", "derived"]},
+    "steps": CARD_STEPS,
+    "links": CARD_LINKS,
 }
 CARD = obj({**SUMMARY, "open_asks": {**array(ASK), "maxItems": 3}}, (*SUMMARY, "open_asks"))
 
@@ -343,6 +389,9 @@ def register(registry):
                     "pictures",
                     "fields",
                     "steps",
+                    "summary",
+                    "step",
+                    "links",
                     "evidence",
                     "answer",
                     "action",
@@ -359,10 +408,10 @@ def register(registry):
         "board_list",
         "Slate board",
         "Slate board: cards grouped in board order. Use when choosing or checking shared work. "
-        "Requires board:read. Returns sanitized untrusted summaries, claims, open asks and "
-        "answers from the last 72 hours; "
-        "bounded five-column paging, limit 1-100 (60 default). Done is hidden unless requested, "
-        "capped at 15; closed issues count as Done. Partial views are marked.",
+        "Requires board:read. Returns untrusted summaries, steps, links, claims, open asks and "
+        "answers from the last 72 hours. Bounded five-column scan, limit 1–100 (default 60). "
+        "Done is hidden unless requested and capped at 15. Closed issues count as Done. "
+        "Partial views are marked.",
         {
             "project": {
                 **string(201),
@@ -406,9 +455,9 @@ def register(registry):
         "Slate card detail and discussion. Use when reading shared work before acting. "
         "Requires board:read and attached repo#number "
         "(owner/repo#number or general #number accepted). "
-        "Returns sanitized untrusted summary, latest 10 asks, body up to 6000 and "
-        "latest 30 comments "
-        "up to 1500 characters each; absent membership is not_found.",
+        "Returns untrusted summary, steps, links, latest 10 asks, body up to 6000 characters and "
+        "latest 30 comments with headlines and bodies up to 1500 characters. "
+        "Absent membership is not_found.",
         {"card": CARD_REF},
         {
             **SUMMARY,
@@ -421,9 +470,10 @@ def register(registry):
                         {
                             "author": {"type": "string", "maxLength": 100},
                             "created": {"type": "string", "maxLength": 80},
+                            "headline": {"type": "string", "maxLength": 120},
                             "body": {"type": "string", "maxLength": 1500},
                         },
-                        ("author", "created", "body"),
+                        ("author", "created", "headline", "body"),
                     )
                 ),
                 "maxItems": 30,
@@ -436,16 +486,21 @@ def register(registry):
         "board_add",
         "Add Slate card",
         "Slate card creation. Use when capturing an idea or follow-up. Requires board:write, "
-        "allowlisted repo, title ≤70 characters and body ≤8000. Lead with 1–3 short lines "
-        "(what and why), then details after a blank line. Defaults to general repo and Ideas. "
-        "Done is unavailable. "
-        "Returns sanitized untrusted summary and duplicate flag. Non-idempotent except for "
-        "matching open repo/title.",
+        "allowlisted repo, title ≤70 and body ≤8000 characters. Include a one-line summary, steps "
+        "and links when available. Defaults to general repo and Ideas. Done is unavailable. "
+        "Returns untrusted card shape and duplicate flag. Non-idempotent except for matching "
+        "open repo/title.",
         {
             "title": CARD_TITLE,
             "repo": string(201),
             "body": CARD_BODY,
             "column": {"type": "string", "enum": list(COLUMNS[:-1])},
+            "summary": CARD_SUMMARY,
+            "steps": CARD_PROGRESS_INPUTS["steps"],
+            "links": {
+                **CARD_LINKS,
+                "description": "PRs, canvases, builds or related cards. One destination per link.",
+            },
         },
         {**SUMMARY, "duplicate": B},
         required=("title",),
@@ -455,10 +510,10 @@ def register(registry):
         "board_move",
         "Move Slate card",
         "Slate card movement and claiming. Use when starting, finishing or blocking work. "
-        "Requires board:write, attached card and allowlisted repo; Needs you requires an exact "
-        "physical owner action in note (up to 2000 characters). "
-        "In progress claims for the caller; Done closes, "
-        "others reopen. Notes post as attributed comments. Returns sanitized untrusted summary.",
+        "Requires board:write, attached card and allowlisted repo. Needs you requires a note "
+        "with an exact physical owner action (≤2000 characters). In progress claims the card. "
+        "Done closes, other moves reopen. Notes post as comments. Update summary, steps or links "
+        "(merge by label, 6 max). Returns untrusted card shape.",
         {
             "card": CARD_REF,
             "column": COLUMN,
@@ -466,6 +521,7 @@ def register(registry):
                 **string(2000),
                 "description": "Required for Needs you: exactly what the owner must do",
             },
+            **CARD_PROGRESS_INPUTS,
         },
         SUMMARY,
         required=("card", "column"),
@@ -475,10 +531,19 @@ def register(registry):
         "board_comment",
         "Comment on Slate card",
         "Slate card progress comments. Use when recording progress or context. Requires "
-        "board:write, an attached card, allowlisted repo and body up to 4000 characters. "
-        "Posts with the authenticated caller's attribution and records a local last note/actor. "
-        "Returns comment ID and sanitized untrusted card summary. Non-idempotent.",
-        {"card": CARD_REF, "body": string(4000)},
+        "board:write, attached card, allowlisted repo and body ≤4000 characters. Lead with a "
+        "headline and aim for ≤400 characters. Posts with caller attribution. Update summary, "
+        "steps or links (merge by label, 6 max). Returns comment ID and untrusted card shape. "
+        "Non-idempotent.",
+        {
+            "card": CARD_REF,
+            "body": {
+                **string(4000),
+                "description": "One-line headline, then optional details after a blank line. "
+                "Keep it within 400 characters.",
+            },
+            **CARD_PROGRESS_INPUTS,
+        },
         {"comment_id": ID, **SUMMARY},
         required=("card", "body"),
         write=True,
@@ -489,7 +554,7 @@ def register(registry):
         "Slate structured questions. Use when the owner must decide or supply values. "
         "Requires board:write, allowlisted open card, one-sentence prompt ≤120 characters "
         "and detail ≤400. Returns untrusted ask. 5 open max, 8 evidence lines, 8 option/4 ask "
-        "pictures (PNG/JPEG, 360 KiB, configured roots). Confirm action forces destructive. "
+        "pictures (PNG/JPEG, 360 KiB, configured roots). Actions may need a second tap. "
         "Moves to Needs you. Keys only via kind=secret. Non-idempotent.",
         {
             "card": CARD_REF,
@@ -572,8 +637,8 @@ def register(registry):
         "Slate structured answers. Use when the owner's surface answers an ask. Requires "
         "board:answer, allowlisted repo and another client's open ask (own add-key asks need "
         "elevate:pair). Returns untrusted summary, ask and action result. Yes applies "
-        "scope/media-root/secret actions; root needs a phone signature. Secret answers go "
-        "to their store, recorded as provided. Restores column. Non-idempotent.",
+        "scope, media-root, secret and routine actions. Root needs a phone signature. "
+        "Stores secret answers privately. Restores column. Non-idempotent.",
         {"ask_id": ASK_ID, "answer": ANSWER},
         {**SUMMARY, "ask": ASK},
         required=("ask_id", "answer"),

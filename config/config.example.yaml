@@ -329,6 +329,9 @@ backends:
   # scripts/owner-enable-apple-notes.sh (after enabling this backend).
   apple_notes:
     enabled: false
+  # Owner setup: scripts/owner-enable-music.sh enables Music Automation and scopes.
+  music:
+    enabled: false
   # Things shares the eventkit socket; may be enabled independently.
   things:
     enabled: false

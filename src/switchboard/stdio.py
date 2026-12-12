@@ -20,7 +20,7 @@ def _mcp_timeout_s(message: object) -> int:
     if isinstance(message, dict) and message.get("method") == "tools/call":
         params = message.get("params")
         if isinstance(params, dict):
-            return request_timeout_s(params.get("arguments"))
+            return request_timeout_s(params.get("arguments"), params.get("name"))
     return DEFAULT_TIMEOUT_S
 
 

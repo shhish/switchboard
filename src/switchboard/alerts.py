@@ -129,6 +129,7 @@ class AlertDelivery:
             )
 
     async def start(self):
+        self.recover_interrupted(time.time())
         self.session = aiohttp.ClientSession(
             trust_env=False,
             cookie_jar=aiohttp.DummyCookieJar(),
@@ -161,9 +162,20 @@ class AlertDelivery:
         async with self.lock:
             await self._deliver_due(now)
 
+    def recover_interrupted(self, now):
+        with self.db:
+            # An interrupted digest may have reached the destination. Neither transport
+            # can deduplicate it, so expose that ambiguity without sending it again.
+            self.db.execute(
+                "UPDATE alert_outbox SET failed_at=?, last_error_code='uncertain' "
+                "WHERE sending_at IS NOT NULL AND delivered_at IS NULL AND failed_at IS NULL",
+                (now,),
+            )
+
     async def _deliver_due(self, now=None):
         real_clock = now is None
         now = time.time() if real_clock else now
+        self.recover_interrupted(now)
         self.prune(now)
         rows = self.db.execute(
             "SELECT * FROM alert_outbox WHERE delivered_at IS NULL AND failed_at IS NULL "
@@ -188,8 +200,14 @@ class AlertDelivery:
                     )
                     self.record_channel(row["channel"], now, "expired")
                 continue
+            payload = json.loads(row["payload"])
+            if row["dedupe_key"].startswith("home-digest:"):
+                with self.db:
+                    self.db.execute(
+                        "UPDATE alert_outbox SET sending_at=? WHERE id=?", (now, row["id"])
+                    )
             try:
-                await self.send(row["channel"], json.loads(row["payload"]))
+                await self.send(row["channel"], payload)
                 code = None
             except (aiohttp.ClientError, TimeoutError):
                 code = "transport_failed"
@@ -201,7 +219,7 @@ class AlertDelivery:
             completed = time.time() if real_clock else now
             delay = BACKOFF_MINUTES[min(attempts - 1, len(BACKOFF_MINUTES) - 1)] * 60
             with self.db:
-                if code is None and json.loads(row["payload"])["kind"] in (
+                if code is None and payload["kind"] in (
                     "down",
                     "reminder",
                     "escalation",
@@ -213,7 +231,7 @@ class AlertDelivery:
                 self.record_channel(row["channel"], completed, code)
                 self.db.execute(
                     "UPDATE alert_outbox SET attempts=?, next_attempt_at=?, delivered_at=?, "
-                    "last_error_code=? WHERE id=?",
+                    "last_error_code=?, sending_at=NULL WHERE id=?",
                     (
                         attempts,
                         completed + delay,
@@ -247,7 +265,8 @@ class AlertDelivery:
                     "Content-Type": "text/plain; charset=utf-8",
                     "Title": payload["title"],
                     "Priority": "high"
-                    if payload["kind"] in ("down", "reminder", "escalation")
+                    if payload.get("tier") == "urgent"
+                    or payload["kind"] in ("down", "reminder", "escalation")
                     else "default",
                     "Tags": "white_check_mark" if payload["kind"] == "recovery" else "warning",
                 },

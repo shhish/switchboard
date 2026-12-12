@@ -8,7 +8,9 @@ let package = Package(
   targets: [
     .target(
       name: "EventKitBridge",
-      resources: [.copy("Resources/Things.applescript"), .copy("Resources/AppleNotes.applescript")]),
+      resources: [.copy("Resources/Things.applescript"), .copy("Resources/AppleNotes.applescript"),
+        .copy("Resources/Music.applescript"),
+      ]),
     .executableTarget(name: "SwitchboardEventKit", dependencies: ["EventKitBridge"]),
     .testTarget(name: "EventKitBridgeTests", dependencies: ["EventKitBridge"]),
   ],

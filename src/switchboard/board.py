@@ -11,23 +11,34 @@ import shutil
 import stat
 import time
 from datetime import UTC, date, datetime, timedelta
+from html import unescape
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import handover
 from .ask_actions import apply_action, validate_action
 from .auth import private_dir
-from .domains.board import ASK_DETAIL, ASK_MEDIA_MAX_BYTES, ASK_PROMPT, CARD_TITLE, COLUMNS
+from .domains.board import (
+    ASK_DETAIL,
+    ASK_MEDIA_MAX_BYTES,
+    ASK_PROMPT,
+    CARD_LINKS,
+    CARD_STEPS,
+    CARD_TITLE,
+    COLUMNS,
+)
 from .domains.common import sanitize_text
 from .errors import CapabilityError
 from .execution import Execution
 from .git import Git, invalid, mapping
+from .gitea import SLUG
 from .memory import CALL_CONTEXT
 from .schema import validate
 
 CACHE_SECONDS = 300
 SENTENCE_BREAK = re.compile(
     r"""(?:[!?]+|(?<!\b[A-Z])(?<!(?i:\bMr|\bMs|\bDr|\bvs))(?<!(?i:\be\.g|\bi\.e))\.)"""
-    r"""["'”’)\]]*\s+\S|[。！？]+["'”’）】]*\s*[^。！？"'”’）】\s]"""
+    r"""["'”’)\]]*(?=\s+\S)|[。！？]+["'”’）】]*(?=\s*[^。！？"'”’）】\s])"""
 )
 
 
@@ -39,6 +50,91 @@ def positive(value):
     if type(value) is not int or value < 1:
         invalid()
     return value
+
+
+def prose(value, limit=6000):
+    """Card prose for people: bounded, control characters removed, line breaks kept.
+
+    Bodies and comments are markdown the Server app renders; flattening them to one
+    line turned every card into a wall of text. Still untrusted data, never instructions.
+    """
+    value = value if isinstance(value, str) else ""
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    value = re.sub(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", "", value)
+    value = "\n".join(line.rstrip() for line in value.split("\n"))
+    value = re.sub(r"\n{3,}", "\n\n", value).strip()
+    return value[:limit]
+
+
+def markdown_lines(value):
+    """Extract display text from common Slate Markdown, keeping line boundaries."""
+    value = re.sub(r"<!--.*?-->", "", value, flags=re.DOTALL)
+    value = re.sub(r"!?\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])", r"\1", value)
+    value = re.sub(r"</?[A-Za-z][\w-]*(?:\s[^<>]*)?\s*/?>", "", value)
+    value = re.sub(r"<((?:https?://|mailto:)[^<>\s]+)>", r"\1", value)
+    for line in value.splitlines():
+        line = re.sub(r"^\s*(?:>\s*)+", "", line).strip()
+        if re.match(r"^(?:`{3,}|~{3,}|\[[^\]]+\]:|(?:[-*_]\s*){3,}$|=+$)", line):
+            continue
+        line = re.sub(r"^(?:#{1,6}|[-+*]|\d+[.)])\s+(?:\[[ xX]\]\s+)?", "", line)
+        line = re.sub(r"\s+#+$", "", line)
+        line = re.sub(r"(`+|\*{1,3}|~~)(?=\S)(.+?)(?<=\S)\1", r"\2", line)
+        line = re.sub(r"(?<!\w)(_{1,3})(?=\S)(.+?)(?<=\S)\1(?!\w)", r"\2", line)
+        if plain := text(unescape(re.sub(r"\\([^\w\s])", r"\1", line)), len(line)):
+            yield plain
+
+
+def derived_summary(body):
+    body = re.sub(r"(?:^|\n\n)_Added by [^\n]+ via Switchboard\._\Z", "", prose(body))
+    plain = " ".join(markdown_lines(body))
+    boundary = SENTENCE_BREAK.search(plain)
+    return plain[: min(boundary.end() if boundary else len(plain), 140)].rstrip()
+
+
+def comment_object(comment):
+    body = prose(comment.get("body"))
+    return {
+        "author": text(mapping(comment.get("user")).get("login"), 100),
+        "created": text(comment.get("created_at"), 80),
+        "headline": next(markdown_lines(body), "")[:120].rstrip(),
+        "body": body[:1500],
+    }
+
+
+def card_shape_line(value, field):
+    if value.splitlines() != [value] or not (clean := text(value)):
+        raise CapabilityError("invalid_arguments", f"{field} must be one non-blank line")
+    return clean
+
+
+def card_link(link):
+    if ("url" in link) == ("card" in link):
+        raise CapabilityError("invalid_arguments", "A card link needs exactly one of url or card")
+    if "card" in link and not re.fullmatch(rf"{SLUG}#[1-9][0-9]*", link["card"]):
+        raise CapabilityError("invalid_arguments", "Link card must be repo#number")
+    if "url" in link:
+        url = link["url"]
+        try:
+            parts = urlsplit(url)
+            valid = (
+                parts.scheme in {"http", "https"}
+                and parts.hostname
+                and parts.username is None
+                and not re.search(r'[\s\x00-\x1f\x7f-\x9f\\<>"]', url)
+                and (parts.port is None or parts.port > 0)
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise CapabilityError("invalid_arguments", "Link URL must be an absolute HTTP(S) URL")
+    return {**link, "label": card_shape_line(link["label"], "Link label")}
+
+
+def action_markdown(action):
+    summary = action["summary"]
+    if action["type"] == "approve_routine":
+        return re.sub(r"([\\`*_{}\[\]<>@])", r"\\\1", summary)
+    return summary
 
 
 def title_key(value):
@@ -151,9 +247,11 @@ class Board:
         issue_id = positive(issue.get("id"))
         number = positive(issue.get("number"))
         receipt = self.core.storage.db.execute(
-            "SELECT claimed_by, last_actor, last_note FROM board_cards WHERE issue_id=?",
+            "SELECT claimed_by, last_actor, last_note, summary, steps, links "
+            "FROM board_cards LEFT JOIN board_card_shapes USING (issue_id) WHERE issue_id=?",
             (issue_id,),
         ).fetchone()
+        stored = receipt["summary"] if receipt else None
         labels = issue.get("labels") or []
         if not isinstance(labels, list) or issue.get("state") not in ("open", "closed"):
             invalid()
@@ -175,6 +273,10 @@ class Board:
             "repo": repo.split("/", 1)[1],
             "number": number,
             "title": text(issue.get("title")),
+            "summary": stored if stored is not None else derived_summary(issue.get("body")),
+            "summary_source": "stored" if stored is not None else "derived",
+            "steps": json.loads(receipt["steps"]) if receipt and receipt["steps"] else [],
+            "links": json.loads(receipt["links"]) if receipt and receipt["links"] else [],
             "column": "Done" if issue["state"] == "closed" else column,
             "state": issue["state"],
             "updated": text(issue.get("updated_at"), 80),
@@ -296,22 +398,20 @@ class Board:
         count = issue.get("comments", 0)
         if type(count) is not int or count < 0:
             invalid()
-        # Gitea comments are oldest first. Read the last two 30-row pages using
-        # the issue's count, rather than fetching a page for every old comment.
-        last = max(1, (count + 29) // 30)
+        # Gitea's issue comments endpoint ignores page/limit and returns every
+        # comment, oldest first (seen live on 2026-12-09: a card
+        # with 43 comments came back whole on every page). One read, keep the tail.
         comments = []
-        for page in range(max(1, last - 1), last + 1):
-            rows = await self.api.request(
-                f"{self.git.path(repo)}/issues/{number}/comments",
-                params={"page": page, "limit": 30},
-            )
-            if (
-                not isinstance(rows, list)
-                or not all(isinstance(r, dict) for r in rows)
-                or len(rows) > 30
-            ):
+        if count:
+            rows = await self.api.request(f"{self.git.path(repo)}/issues/{number}/comments")
+            if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
                 invalid()
-            comments.extend(rows)
+            seen = set()
+            for row in rows:
+                key = positive(row.get("id"))
+                if key not in seen:
+                    seen.add(key)
+                    comments.append(row)
         comments.sort(key=lambda r: (text(r.get("created_at"), 80), positive(r.get("id"))))
         result = {
             "status": "ok",
@@ -324,17 +424,10 @@ class Board:
                     (issue["id"],),
                 )
             ],
-            "body": text(issue.get("body"), 6000),
+            "body": prose(issue.get("body"), 6000),
             "created": text(issue.get("created_at"), 80),
-            "comments": [
-                {
-                    "author": text(mapping(c.get("user")).get("login"), 100),
-                    "created": text(c.get("created_at"), 80),
-                    "body": text(c.get("body"), 1500),
-                }
-                for c in comments[-30:]
-            ],
-            "truncated": count > 30,
+            "comments": [comment_object(c) for c in comments[-30:]],
+            "truncated": len(comments) > 30,
         }
         overflow = len(json.dumps(result)) - 475_000
         while overflow > 0 and result["asks"]:
@@ -345,7 +438,45 @@ class Board:
             result["truncated"] = True
         return result
 
-    def record(self, issue, repo, column, client, note=None, *, claim=False):
+    def shape_update(self, args, issue_id=None):
+        if not {"summary", "steps", "step", "links"}.intersection(args):
+            return None
+        stored = None
+        if issue_id is not None:
+            stored = self.core.storage.db.execute(
+                "SELECT summary, steps, links FROM board_card_shapes WHERE issue_id=?", (issue_id,)
+            ).fetchone()
+        summary, steps, links = stored if stored else (None, "[]", "[]")
+        if "summary" in args:
+            summary = card_shape_line(args["summary"], "Summary")
+        if args.get("links"):
+            incoming = [card_link(link) for link in args["links"]]
+            if issue_id is not None:
+                by_label = {link["label"]: link for link in json.loads(links)}
+                by_label.update((link["label"], link) for link in incoming)
+                incoming = list(by_label.values())[-CARD_LINKS["maxItems"] :]
+            links = json.dumps(incoming)
+        if "steps" in args or "step" in args:
+            checklist = args["steps"] if "steps" in args else json.loads(steps)
+            by_label = {}
+            for item in checklist:
+                label = card_shape_line(item["label"], "Step label")
+                if label in by_label:
+                    raise CapabilityError("invalid_arguments", "Step labels must be unique")
+                by_label[label] = item["state"]
+            if "step" in args:
+                step = args["step"]
+                by_label[card_shape_line(step["label"], "Step label")] = step["state"]
+            if len(by_label) > CARD_STEPS["maxItems"]:
+                raise CapabilityError("invalid_arguments", "A checklist can have at most 10 steps")
+            if list(by_label.values()).count("doing") > 1:
+                raise CapabilityError("invalid_arguments", "Only one step can be doing")
+            steps = json.dumps(
+                [{"label": label, "state": state} for label, state in by_label.items()]
+            )
+        return summary, steps, links
+
+    def record(self, issue, repo, column, client, note=None, *, claim=False, shape=None):
         summary = self.summary(issue, repo, column)
         # Leaving the active columns ends a claim; Needs you keeps it so the work returns.
         claimed = (
@@ -373,6 +504,13 @@ class Board:
                     datetime.now(UTC).isoformat(),
                 ),
             )
+            if shape is not None:
+                db.execute(
+                    "INSERT INTO board_card_shapes (issue_id, summary, steps, links) "
+                    "VALUES (?, ?, ?, ?) ON CONFLICT(issue_id) DO UPDATE SET "
+                    "summary=excluded.summary, steps=excluded.steps, links=excluded.links",
+                    (issue["id"], *shape),
+                )
         return self.summary(issue, repo, column)
 
     async def add(self, client, args):
@@ -384,6 +522,7 @@ class Board:
                 raise CapabilityError("invalid_arguments", "Title must not be blank")
         else:
             validate_card_title(args["title"])
+        shape = self.shape_update(args)
         column = args.get("column", "Ideas")
         async with self._write_lock:
             board, rows, partial = await self.snapshot()
@@ -414,7 +553,11 @@ class Board:
                 f"{board['prefix']}/columns/{board['columns'][column]}/issues/{positive(issue.get('id'))}",
                 method="POST",
             )
-            return {"status": "ok", **self.record(issue, repo, column, client), "duplicate": False}
+            return {
+                "status": "ok",
+                **self.record(issue, repo, column, client, shape=shape),
+                "duplicate": False,
+            }
 
     async def move(self, client, args):
         repo, number = self.reference(args["card"])
@@ -427,6 +570,7 @@ class Board:
             )
         async with self._write_lock:
             board, issue, _ = await self.lookup(repo, number)
+            shape = self.shape_update(args, issue["id"])
             # Move before closing/reopening, so failed moves do not change issue state.
             await self.api.request(
                 f"{board['prefix']}/issues/{issue['id']}/move",
@@ -440,8 +584,8 @@ class Board:
                     method="PATCH",
                     payload={"state": desired},
                 )
-            # Retain a successful claim even if the later comment or refresh fails.
-            self.record(issue, repo, column, client, claim=column == "In progress")
+            # Retain a successful move's local changes if the later comment or refresh fails.
+            self.record(issue, repo, column, client, claim=column == "In progress", shape=shape)
             if note is not None:
                 await self.api.request(
                     f"{self.git.path(repo)}/issues/{number}/comments",
@@ -464,6 +608,7 @@ class Board:
             raise CapabilityError("invalid_arguments", "Comment must not be blank")
         async with self._write_lock:
             _, issue, column = await self.lookup(repo, number)
+            shape = self.shape_update(args, issue["id"])
             comment = mapping(
                 await self.api.request(
                     f"{self.git.path(repo)}/issues/{number}/comments",
@@ -472,7 +617,7 @@ class Board:
                 )
             )
             comment_id = positive(comment.get("id"))
-            self.record(issue, repo, column, client, args["body"])
+            self.record(issue, repo, column, client, args["body"], shape=shape)
             issue = await self.read_issue(repo, number, issue["id"])
             return {
                 "status": "ok",
@@ -827,6 +972,8 @@ class Board:
                 in {
                     "type",
                     "summary",
+                    "routine",
+                    "hash",
                     "result",
                     "message",
                     "sign_payload",
@@ -874,6 +1021,8 @@ class Board:
         if "action" in spec and "sign_payload" in spec["action"]:
             for name in ("sign_payload", "steps", "summary"):
                 result["action"][name] = spec["action"][name]
+        if spec.get("action", {}).get("type") == "approve_routine":
+            result["action"]["summary"] = text(spec["action"]["summary"], 20_000)
         return result
 
     def open_asks(self, issue_id, limit=3):
@@ -999,7 +1148,31 @@ class Board:
             (recipe,),
         ).fetchall()
 
-    async def ask(self, client, args, *, signin=False, root_reason=None):
+    def open_routine_ask(self, action, *, card=None):
+        sql = """
+            SELECT * FROM board_asks WHERE state='open'
+            AND json_extract(spec, '$.action.type')='approve_routine'
+            AND json_extract(spec, '$.action.routine')=?
+            AND json_extract(spec, '$.action.hash')=?
+            AND json_extract(spec, '$.action.summary')=?
+        """
+        args = [action["routine"], action["hash"], action["summary"]]
+        sql += " AND json_extract(spec, '$.action.enable_token') IS ?"
+        args.append(action.get("enable_token"))
+        sql += " AND json_extract(spec, '$.action.proposal_generation') IS ?"
+        args.append(action.get("proposal_generation"))
+        sql += " AND coalesce(json_extract(spec, '$.action.target_ids'), '[]')=json(?)"
+        args.append(json.dumps(action["target_ids"]))
+        if card is not None:
+            repo, number = self.reference(card)
+            self.core.policy.require_git_repo(repo)
+            sql += " AND card IN (?, ?)"
+            args.extend((f"{repo}#{number}", f"{repo.split('/')[-1]}#{number}"))
+        return self.core.storage.db.execute(
+            sql + " ORDER BY created_at DESC LIMIT 1", args
+        ).fetchone()
+
+    async def ask(self, client, args, *, signin=False, root_reason=None, routine_snapshot=None):
         if args.get("action", {}).get("type") == "approve_signin" and not signin:
             raise CapabilityError("invalid_arguments", "Sign-in asks are server-created only")
         spec = self.ask_spec(args)
@@ -1031,14 +1204,37 @@ class Board:
                             raise CapabilityError(
                                 "invalid_arguments", "Root helper not installed"
                             ) from None
+                    if action["type"] == "approve_routine" and routine_snapshot is None:
+                        self.core.policy.require_scope(client, "routines:propose")
                     spec["action"] = validate_action(
-                        self.core, args["action"], helper_status=helper_status
+                        self.core,
+                        args["action"],
+                        helper_status=helper_status,
+                        routine_snapshot=routine_snapshot,
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     raise CapabilityError(
                         "invalid_arguments", "Invalid or unavailable ask action"
                     ) from None
-                spec["destructive"] = True
+                canonical = spec["action"]
+                if canonical["type"] == "approve_routine":
+                    # The app sends a non-destructive confirm in one tap. Keep the
+                    # quick answer prompt and buttons as server-authored as the summary.
+                    spec["prompt"] = canonical["summary"].partition(". ")[0] + "?"
+                    spec["options"][0]["label"] = "Turn on"
+                    spec["options"][1]["label"] = "Keep off"
+                    spec["recommended"] = None
+                    spec["destructive"] = False
+                elif (
+                    canonical["type"] == "grant_scope" and canonical["scope"] == "routines:activate"
+                ):
+                    spec["prompt"] = f"Allow {canonical['client']} to activate low-risk routines?"
+                    spec["options"][0]["label"] = "Grant"
+                    spec["options"][1]["label"] = "Keep off"
+                    spec["recommended"] = None
+                    spec["destructive"] = False
+                else:
+                    spec["destructive"] = True
             pictures = self.picture_inputs(args)
             option_pictures = {o["id"] for o in args.get("options", []) if "image" in o}
             for option in spec["options"]:
@@ -1074,7 +1270,7 @@ class Board:
                 if spec["detail"]:
                     lines.extend(["", spec["detail"]])
                 if "action" in spec:
-                    lines.extend(["", "Switchboard action: " + spec["action"]["summary"]])
+                    lines.extend(["", "Switchboard action: " + action_markdown(spec["action"])])
                 if spec["handover"]:
                     secret = spec["handover"]
                     lines.extend(
@@ -1188,6 +1384,12 @@ class Board:
                     "resource_denied",
                     "Only the asker may withdraw; clients cannot answer their own asks",
                 )
+            if not withdraw and stored_action.get("type") == "approve_routine":
+                version = self.core.routines.store.version(hashed=stored_action["hash"])
+                if version and version["author"] == client:
+                    raise CapabilityError(
+                        "resource_denied", "Authors cannot answer their own routine approval"
+                    )
             if row["state"] != "open":
                 raise CapabilityError(
                     "invalid_arguments",
@@ -1227,7 +1429,7 @@ class Board:
                         self.ask_row(row["ask_id"]), spec, args["answer"].get("signature")
                     )
                 else:
-                    action.update(apply_action(self.core, row["ask_id"], action))
+                    action.update(await apply_action(self.core, row["ask_id"], action))
                 self.core.audit.append(
                     client=client,
                     capability="board_answer",
@@ -1283,7 +1485,7 @@ class Board:
             )
             if not withdraw and "action" in spec:
                 action = spec["action"]
-                body += "\n\nSwitchboard action: " + action["summary"] + ". "
+                body += "\n\nSwitchboard action: " + action_markdown(action) + ". "
                 body += action.get("message", "Not applied (declined)") + "."
             await self.api.request(
                 f"{self.git.path(repo)}/issues/{number}/comments",
@@ -1311,7 +1513,10 @@ class Board:
 
     async def answer(self, client, args):
         row = self.ask_row(args["ask_id"])
-        if row["kind"] == "secret":
+        if (
+            row["kind"] == "secret"
+            or json.loads(row["spec"]).get("action", {}).get("type") == "approve_routine"
+        ):
             # A dropped or timed-out request must not free the write lock mid-write or skip
             # the comment and column restore once the value is saved: finish, then cancel.
             work = asyncio.ensure_future(self.finish_ask(client, args))

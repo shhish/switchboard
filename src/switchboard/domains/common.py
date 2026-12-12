@@ -34,6 +34,7 @@ STATUS_OUTCOMES = {
     "already_available": "already_done",
     "already_requested": "already_done",
     "approval_required": "needs_approval",
+    "owner_required": "needs_approval",
     "blocklisted": "blocked",
     "resource_denied": "blocked",
     "denied": "blocked",
@@ -84,6 +85,12 @@ TEXT_LIMITS = {
     "timezone_note": 200,
     "summary": 300,
     "details": 2000,
+    "detail": 2000,
+    "actor": 220,
+    "accessory": 200,
+    "what": 600,
+    "why": 2000,
+    "reason": 2000,
     "resolution": 500,
     "wind": 300,
     "wind_direction": 300,
@@ -102,6 +109,13 @@ def sanitize_text(value, limit=300):
 
 def sanitize_external(value, field=""):
     if isinstance(value, dict):
+        if field == "action" and value.get("type") == "approve_routine":
+            return {
+                key: sanitize_text(item, 20_000)
+                if key == "summary"
+                else sanitize_external(item, key)
+                for key, item in value.items()
+            }
         return {key: sanitize_external(item, key) for key, item in value.items()}
     if isinstance(value, list):
         return [sanitize_external(item, field) for item in value]

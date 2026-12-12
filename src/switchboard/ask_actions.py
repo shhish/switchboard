@@ -63,7 +63,7 @@ def grant_summary(grants):
     return "Gives " + "; ".join(clauses)
 
 
-def validate_action(core, action, *, applying=False, helper_status=None):
+def validate_action(core, action, *, applying=False, helper_status=None, routine_snapshot=None):
     """Return canonical, server-authored approval text, never agent-authored text."""
     kind = action["type"]
     if kind == "approve_signin":
@@ -79,6 +79,33 @@ def validate_action(core, action, *, applying=False, helper_status=None):
         from .elevate import validate_root
 
         return validate_root(action, helper_status)
+    if kind == "approve_routine":
+        from .domains.routines import (
+            ENABLE_ARGS,
+            VERSION_ARGS,
+            check_enable,
+            engine,
+            matching_version,
+        )
+        from .routines.risk import activation_summary, activation_targets
+        from .schema import obj, validate
+
+        enable = "enable_token" in action
+        fields = VERSION_ARGS | (ENABLE_ARGS if enable else {})
+        validate(action, obj({"type": {"enum": [kind]}, **fields}, ("type", *fields)))
+        version = matching_version(core, action["routine"], action["hash"], pending=not enable)
+        eng = engine(core)
+        if enable:
+            check_enable(eng, version, action["enable_token"])
+        snapshot = routine_snapshot or (eng.index, eng.scenes)
+        approval = {
+            **action,
+            "summary": activation_summary(version, *snapshot, model=eng.house.model),
+            "target_ids": activation_targets(version, *snapshot, model=eng.house.model),
+        }
+        if not enable and (generation := eng.store.meta(f"proposal_generation:{version['hash']}")):
+            approval["proposal_generation"] = int(generation)
+        return approval
     if kind in {"grant_scope", "grant_scopes"}:
         if kind == "grant_scope":
             if set(action) != {"type", "client", "scope"}:
@@ -239,10 +266,35 @@ def replace_yaml(path, ask_id, original, data, validate):
         stage.unlink(missing_ok=True)
 
 
-def apply_action(core, ask_id, action):
-    """Synchronous under Board's writer lock; all failures produce a safe saved receipt."""
+async def apply_action(core, ask_id, action):
+    """Apply under the Board writer lock and return a safe saved receipt."""
     try:
         raw = {k: v for k, v in action.items() if k not in {"summary", "result", "message"}}
+        if action["type"] == "approve_routine":
+            from .domains.routines import ENABLE_ARGS, activate_version
+
+            try:
+                await activate_version(
+                    core,
+                    "owner (Server app)",
+                    raw["routine"],
+                    raw["hash"],
+                    tap_summary=action["summary"],
+                    tap_generation=action.get("proposal_generation", 0),
+                    tap_targets=action.get("target_ids"),
+                    enable={key: raw[key] for key in ENABLE_ARGS}
+                    if "enable_token" in raw
+                    else None,
+                )
+            except CapabilityError as exc:
+                message = {
+                    "not_found": "This version is no longer pending",
+                    "changed": "The routine changed. Request approval again",
+                    "model_in_use": "Active routines still depend on the current house model",
+                    "invalid_routine": "The routine no longer passes validation",
+                }.get(exc.code, "Could not verify the routine for activation")
+                return {"result": "failed", "message": message}
+            return {"result": "applied", "message": "Routine version activated"}
         validated = validate_action(core, raw, applying=True)
         if validated != {k: v for k, v in action.items() if k not in {"result", "message"}}:
             invalid()

@@ -2,12 +2,11 @@
 # Runs on the owner-scoped host runner `mac-mini-ci` (homelab-ops runs it).
 name: Validate
 
+# Pull requests only: git_pr_land rebases before CI, so the merge commit's tree is the
+# tree this run tested. A second run on main would repeat the same suite.
 on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
-  push:
-    branches:
-      - main
 
 concurrency:
   group: validate-${{ github.ref }}

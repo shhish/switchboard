@@ -67,6 +67,7 @@ async def nws(core, config):
             "windDirection": {"value": 315, "unitCode": "wmoUnit:degree_(angle)"},
             "timestamp": today.isoformat(),
             "textDescription": "Clear",
+            "cloudLayers": [{"amount": "FEW"}, {"amount": "BKN"}],
             "private": "PRIVATE",
         }
     }
@@ -134,6 +135,7 @@ async def test_now_and_transport(core, nws):
     assert result["temp_c"] == 20 and result["temp_f"] == 68
     assert result["feels_like_f"] == 64.4
     assert result["humidity_percent"] == 42
+    assert result["cloud_cover_percent"] == 75
     assert result["wind_mph"] == 10 and result["wind_direction"] == "NW"
     assert result["station"] == {"id": "KFIRST", "name": "Nearest"}
     assert result["today_high_f"] == 70 and result["today_low_f"] == 50
@@ -405,3 +407,36 @@ async def test_transport_timeout_uses_cached_value(core, nws, monkeypatch):
     client.results.clear()
     result = await core.call("dot", "weather_alerts", {})
     assert result["error"]["code"] == "weather_unavailable"
+
+
+@pytest.mark.parametrize(
+    "layers,description,expected",
+    [
+        ([{"amount": "SKC"}, {"amount": "SCT"}], "Overcast", 40),
+        ([{"amount": "FEW"}, {"amount": "VV"}], "Sunny", 100),
+        ([{"amount": "OVC"}], None, 100),
+        ([{"amount": "INVALID"}], "Clear", None),
+        (None, "Clear", 0),
+        (None, "Mostly Clear", 15),
+        (None, "Fair", 15),
+        (None, "Partly Cloudy", 40),
+        (None, "Mostly Cloudy", 75),
+        (None, "Cloudy", 100),
+        (None, "Fog", 100),
+        (None, "Light Rain", 100),
+        (None, "Snow", 100),
+        (None, "Drizzle", 100),
+        (None, "Haze", None),
+    ],
+)
+def test_observation_cloud_cover(layers, description, expected):
+    observation = NWS.observation(
+        {
+            "properties": {
+                "timestamp": "2026-12-07T12:00:00-05:00",
+                "cloudLayers": layers,
+                "textDescription": description,
+            }
+        }
+    )
+    assert observation["cloud_cover_percent"] == expected

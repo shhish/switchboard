@@ -93,9 +93,25 @@ if [ ! -x "$DEST/.venv/bin/sb" ] && [ ! -x "$TEST_VENV/bin/pytest" ]; then
 fi
 export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
 
+# Skip the full suite when CI already passed on this exact tree: HEAD is a PR merge whose
+# tree equals its PR head, and the optional private SWITCHBOARD_CI_STATUS_CMD (deploy.env)
+# prints "success" for that head commit. Anything else runs the suite here.
+ci_verified() {
+  [ -n "${SWITCHBOARD_CI_STATUS_CMD:-}" ] || return 1
+  local head
+  head="$(git -c maintenance.auto=false rev-parse --verify -q 'HEAD^2')" || return 1
+  [ "$(git -c maintenance.auto=false rev-parse 'HEAD^{tree}')" = \
+    "$(git -c maintenance.auto=false rev-parse "$head^{tree}")" ] || return 1
+  [ "$("$SWITCHBOARD_CI_STATUS_CMD" "$head" 2>/dev/null)" = success ]
+}
+
 if [ ! -x "$DEST/.venv/bin/sb" ]; then
-  echo "testing $SHA with $TEST_VENV"
-  "$TEST_VENV/bin/pytest" -q
+  if ci_verified; then
+    echo "CI passed on this exact tree; skipping the local test suite for $SHA"
+  else
+    echo "testing $SHA with $TEST_VENV"
+    "$TEST_VENV/bin/pytest" -q
+  fi
   "$TEST_VENV/bin/ruff" check .
   # A venv records absolute paths, so build in place; a failed build is removed.
   rm -rf "$DEST"

@@ -13,7 +13,9 @@ import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .language import TYPES, WORDS
+from .language import TYPES, WEATHER_FIELDS, WORDS
+
+REPORT_ORIGINS = ("notification", "poll", "write")
 
 
 def local_zone():
@@ -39,6 +41,7 @@ class HomeIndex:
         self.clock = clock
         self.accessories = {}
         self.chars = {}
+        self.rooms = set()
         self.loaded_ms = None
 
     @staticmethod
@@ -69,31 +72,51 @@ class HomeIndex:
             )
         return rows
 
-    def load(self, rows):
+    def load(self, rows, *, rooms=(), observed_ms=None):
         """Replace everything from a full `/accessories` listing."""
         now = int(self.clock() * 1000)
-        previous = self.chars
+        previous, previous_accessories = self.chars, self.accessories
         self.accessories, self.chars = {}, {}
+        self.rooms = {
+            r["name"].casefold()
+            for r in rooms
+            if isinstance(r, dict) and isinstance(r.get("name"), str)
+        }
         for row in rows if isinstance(rows, list) else []:
             if not isinstance(row, dict) or not isinstance(row.get("id"), str):
                 continue
             aid = row["id"]
-            self.accessories[aid] = {
+            old_accessory = previous_accessories.get(aid, {})
+            self.accessories[aid] = device = {
                 "id": aid,
                 "name": row.get("name") or "",
                 "room": row.get("room") or "",
+                "home": row.get("home") or "",
                 "reachable": row.get("reachable") is not False,
+                "category": row.get("category") if isinstance(row.get("category"), str) else None,
                 "services": [],
+                "char_ids": [],
+                "reachability_known": isinstance(row.get("reachable"), bool),
+                "unreachable_since_ms": old_accessory.get("unreachable_since_ms"),
+                "empty_since_ms": old_accessory.get("empty_since_ms"),
             }
             for service in row.get("services") or []:
                 if not isinstance(service, dict) or service.get("type") == "accessoryInformation":
                     continue
                 types = []
+                writable = []
                 for c in service.get("characteristics") or []:
                     if not isinstance(c, dict) or not isinstance(c.get("id"), str):
                         continue
                     old = previous.get(c["id"])
+                    if old and old["accessory_id"] != aid:
+                        old = None
                     value = c.get("value")
+                    ack = (old or {}).get("ack")
+                    older_snapshot = ack and observed_ms is not None and observed_ms <= ack["at"]
+                    reachable_at = (old or {}).get("reachable_at")
+                    written_value = old["write_value"] if older_snapshot else value
+                    write_reading = old["write_reading"] if older_snapshot else value is not None
                     self.chars[c["id"]] = {
                         "id": c["id"],
                         "accessory_id": aid,
@@ -101,22 +124,119 @@ class HomeIndex:
                         "primary": service.get("primary") is True,
                         "type": c.get("type"),
                         "value": value,
+                        "last_value": value if value is not None else (old or {}).get("last_value"),
+                        **{
+                            key: c[key]
+                            for key in ("min", "max", "step", "format", "validValues")
+                            if key in c
+                        },
                         "writable": c.get("writable") is True,
+                        "readable": c.get("readable") is not False,
                         # Keep when it last changed across reloads, when the value is unchanged.
                         "since_ms": old["since_ms"] if old and old["value"] == value else now,
                         "seen": value is not None,
+                        "write_value": written_value,
+                        "write_reading": write_reading
+                        and (
+                            observed_ms is None
+                            or reachable_at is None
+                            or observed_ms >= reachable_at
+                        ),
+                        "seq": (old or {}).get("seq"),
+                        "ack": ack if device["reachable"] else None,
+                        "reachability_epoch": (old or {}).get("reachability_epoch", 0),
+                        "reachable_at": reachable_at,
+                        "live_report_ms": (old or {}).get("live_report_ms"),
+                        "report_ms": (old or {}).get("report_ms"),
                     }
+                    device["char_ids"].append(c["id"])
                     types.append(c.get("type"))
+                    if c.get("writable") is True:
+                        writable.append(c.get("type"))
                 self.accessories[aid]["services"].append(
                     {
                         "type": service.get("type"),
                         "primary": service.get("primary") is True,
                         "types": types,
+                        "writable_types": writable,
                     }
                 )
+            state = row.get("state")
+            device["state"] = dict(state) if isinstance(state, dict) else {}
+            self.update_health(device, now)
         self.loaded_ms = now
 
-    def apply(self, event, ts_ms=None):
+    def reset_health(self):
+        for device in self.accessories.values():
+            device["unreachable_since_ms"] = device["empty_since_ms"] = None
+
+    def reset_observations(self):
+        for char in self.chars.values():
+            char["ack"] = char["seq"] = None
+            char["reachability_epoch"] += 1
+            char["write_reading"] = False
+
+    def update_health(self, device, now_ms):
+        known = device["reachability_known"]
+        since = device["unreachable_since_ms"]
+        device["unreachable_since_ms"] = (
+            None if not known or device["reachable"] else now_ms if since is None else since
+        )
+        empty = not any(value is not None for value in device["state"].values()) and not any(
+            self.chars[cid]["readable"] and self.chars[cid]["value"] is not None
+            for cid in device["char_ids"]
+        )
+        since = device["empty_since_ms"]
+        device["empty_since_ms"] = (
+            None
+            if not known or not device["reachable"] or not empty
+            else now_ms
+            if since is None
+            else since
+        )
+
+    def write_ack(self, cid, value, epoch, at_ms):
+        c = self.chars.get(cid)
+        if (
+            c
+            and c["reachability_epoch"] == epoch
+            and self.accessories[c["accessory_id"]]["reachable"]
+        ):
+            c["write_value"] = value
+            c["ack"] = {"at": at_ms, "seq": c["seq"]}
+
+    def record_archive(self, cid, times):
+        """Merge report times without changing the live value or its freshness."""
+        if (char := self.chars.get(cid)) is not None:
+            latest = max(times, default=None)
+            if latest is not None:
+                self.advance_watermark(char, "report_ms", latest)
+
+    @staticmethod
+    def advance_watermark(char, field, at):
+        previous = char[field]
+        if previous is None or previous < at:
+            char[field] = at
+
+    @staticmethod
+    def observe_write_reading(char, value, at, seq):
+        # Keep late readings out of relative writes while leaving the ordinary
+        # event stream available to existing triggers and scene followers.
+        ack = char["ack"]
+        old_seq = char["seq"]
+        if old_seq is None and ack:
+            old_seq = ack["seq"]
+        if seq is not None and old_seq is not None and seq <= old_seq:
+            return
+        if ack and at < ack["at"]:
+            return
+        if char["reachable_at"] is not None and at < char["reachable_at"]:
+            return
+        char["seq"] = seq if seq is not None else old_seq
+        char["write_value"] = value
+        char["write_reading"] = value is not None
+
+    def apply(self, event, ts_ms=None, *, seq=None):
         """Updates from one HomeRelay event. Returns what changed:
         `("value", cid, old, new)`, `("repeat", cid, value)` or `("reachable", aid, old, new)`."""
         now = ts_ms or int(self.clock() * 1000)
@@ -127,17 +247,36 @@ class HomeIndex:
                 return []
             new = event.get("value")
             old = c["value"]
+            if new is not None and event.get("origin") in (None, *REPORT_ORIGINS):
+                self.advance_watermark(c, "live_report_ms", now)
+                self.advance_watermark(c, "report_ms", now)
             c["seen"] = True
+            self.observe_write_reading(c, new, now, seq)
             if old == new and c["type"] != "buttonEvent":
                 return [("repeat", c["id"], new)]
             c["value"] = new
+            if new is not None:
+                c["last_value"] = new
             c["since_ms"] = now
+            device = self.accessories[c["accessory_id"]]
+            if c["type"] in device["state"]:
+                device["state"][c["type"]] = new
+            self.update_health(device, int(self.clock() * 1000))
             return [("value", c["id"], old, new)]
         if kind == "reachability":
             a = self.accessories.get(event.get("accessoryId"))
             if a is None or not isinstance(event.get("reachable"), bool):
                 return []
             old, a["reachable"] = a["reachable"], event["reachable"]
+            a["reachability_known"] = True
+            if old != a["reachable"]:
+                for cid in a["char_ids"]:
+                    char = self.chars[cid]
+                    char["write_reading"] = False
+                    char["ack"] = None
+                    char["reachability_epoch"] += 1
+                    char["reachable_at"] = now
+            self.update_health(a, int(self.clock() * 1000))
             return [("reachable", a["id"], old, a["reachable"])] if old != a["reachable"] else []
         return []
 
@@ -292,10 +431,13 @@ def tri_any(values):
 class Evaluator:
     """Evaluates conditions against the index, the clock, the sun and history."""
 
-    def __init__(self, index, *, location, zone, history=None, tools=None, clock=time.time):
+    def __init__(
+        self, index, *, location, zone, history=None, tools=None, variables=None, clock=time.time
+    ):
         self.index = index
         # async (author, tool, args) -> result: reads like weather_now as the routine's author.
         self.tools = tools
+        self.variables = variables
         self.location = location  # (lat, lon) or None
         self.zone = zone
         self.history = history  # async (characteristic_id, window_s) -> summary dict
@@ -316,6 +458,11 @@ class Evaluator:
             return None if inner is None else not inner
         if kind == "device":
             return self.device(cond, notes)
+        if kind == "variable":
+            result = self.variables(cond, run) if self.variables else None
+            if result is None:
+                notes.append(f"unknown: variable {cond['name']}")
+            return result
         if kind == "reachable":
             try:
                 aids = self.index.accessories_for(cond["device"])
@@ -421,7 +568,7 @@ class Evaluator:
             notes.append("unknown: no current weather")
             return None
         results = []
-        for field in ("temp_f", "temp_c", "humidity_percent", "wind_mph"):
+        for field in WEATHER_FIELDS:
             if field in cond:
                 results.append(check_value(None, now.get(field), cond[field]))
         if "conditions" in cond:

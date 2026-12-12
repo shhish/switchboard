@@ -17,10 +17,14 @@ from . import (
     feedback,
     git,
     home,
+    home_issues,
+    home_learning,
+    house,
     jobs,
     mac_ops,
     media,
     memory,
+    music,
     notes,
     ops,
     recipes,
@@ -47,9 +51,13 @@ def build_registry():
     alerts.register(registry)
     recipes.register(registry)
     notes.register(registry)
+    music.register(registry)
     console.register(registry)
     dns.register(registry)
     routines.register(registry)
+    house.register(registry)
+    home_issues.register(registry)
+    home_learning.register(registry)
     audit.register(registry)
     activity.register(registry)
     git.register(registry)
