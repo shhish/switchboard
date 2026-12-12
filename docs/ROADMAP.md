@@ -480,6 +480,9 @@ profiles alongside; light evals (F) follow E.
   allow/block/remove a domain, filter refresh, through Pi agent v5.
 - [x] Agent rules: file papercuts the moment a tool fights you; finish each task with
   one result comment on its card; read the owner's platform map before adding things.
+- [x] Agent rules block cut from 8.3 to 4.9 KB (it loads in every session of every agent):
+  limits the tools already state and ask details the board skill carries are gone, and
+  the block syncs into global files only, not a workspace file on top of them.
 - [x] README tool counts are tested against the registry, so they can't drift.
 - [x] Reliability (2026-11-26): titles with an apostrophe (India's Got Latent) reach
   Seerr search percent-encoded, so `media_search` and `media_show_detail` stop failing

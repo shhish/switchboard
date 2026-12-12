@@ -15,8 +15,9 @@ TARGETS = [
     HOME / ".claude/CLAUDE.md",  # Claude Code, every project
     HOME / ".codex/AGENTS.md",  # Codex, every project
     HOME / ".gemini/config/AGENTS.md",  # Antigravity global rules
-    HOME / "workspace/projects/AGENTS.md",  # OpenClaw workspace and DeepSeek runs here
 ]
+# Global files only: a workspace AGENTS.md loads on top of them, and a second copy there
+# doubles the block (Codex stops loading instructions at 32 KiB combined).
 
 
 def sync(rules: str, path: Path) -> str:
