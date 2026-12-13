@@ -5,15 +5,15 @@
 **One set of hands in your house for every AI agent you use.**
 
 Ask Claude to wake the PS5. Ask Codex why Sonarr restarted at 3am. Ask ChatGPT to dim the bedroom lights.<br/>
-They all go through the same 224 tools, one rulebook and one audit log, running on your own Mac.
+They all go through the same 225 tools, one rulebook and one audit log, running on your own Mac.
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![224 tools](https://img.shields.io/badge/tools-224-success?style=flat-square)
+![225 tools](https://img.shields.io/badge/tools-225-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 224 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 225 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -61,7 +61,7 @@ More things you can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 224 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 225 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -78,7 +78,7 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 | 🖥️ **Keep the servers alive**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts to your phone and email, logs and restarts, plus a Raspberry Pi as a second host. Homebrew package checks and named upgrades, with approval for held/major versions; Cloudflare tunnel probes and approved route changes. |
 | **See what happened**<br/><sub>`activity_feed` · `ops_pulse` · `ops_service_history`</sub> | An owner timeline of agent work, your answers and service incidents, plus hourly health bars and recent service history. |
 | 💾 **Watch disk health**<br/><sub>`storage_*` · 2 tools</sub> | Disk space, fill trends and SMART warnings for NVMe and USB drives, answered at once from the last sample; fill history for the Raspberry Pi. |
-| 🎬 **Watch things**<br/><sub>`media_*` · 17 tools</sub> | Request movies and shows through Seerr, "what should I watch?", continue watching, who watched what, downloads; Plex sessions with separate episode and show names, artwork rating keys, bandwidth and local/remote state. |
+| 🎬 **Watch things**<br/><sub>`media_*` · 18 tools</sub> | Request movies and shows through Seerr, "what should I watch?", continue watching, who watched what, downloads; Plex sessions with separate episode and show names, artwork rating keys, bandwidth and local/remote state; what each HomePod plays, live. |
 | 🔀 **Ship code**<br/><sub>`git_*` · 13 tools</sub> | Gitea PRs, comments, CI jobs and redacted logs, shared checkout status, and annotated release tags. One-call landing rebases, waits for CI, reruns load flakes, and recovers from interrupted Gitea reads and lost merge responses. CI waits support an explicit timeout up to 10 minutes. Landing can explicitly allow absent CI checks on repos without PR workflows. |
 | 📋 **Share the work**<br/><sub>`board_*` · 11 tools</sub> | One Gitea Slate board for ideas, claimed work and structured questions for you. Siri ideas in Things become Ideas cards, merged PRs close cards, and a Stop hook checks for updates on claimed cards. Answer waits support an explicit timeout up to 280 seconds. |
 | **Scan Slate cards**<br/><sub>`board_list` · `board_card`</sub> | One-line card summaries, progress checklists, links to work and a headline for each comment. Slate derives summaries from existing issue descriptions. Agents can attach PRs, canvases and builds as they appear with `board_comment` or `board_move`. |

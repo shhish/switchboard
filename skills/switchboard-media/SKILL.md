@@ -50,6 +50,12 @@ for active work and recent history. A missing source is an uncertainty, not proo
 that a title is absent. Search results are bounded to ten per source. Show TMDB
 IDs may be unavailable without Overseerr. Use `sb doctor` when a backend fails.
 
+`media_airplay_now_playing` says what each HomePod and Apple TV is playing, by
+room, kept live by push updates from the media-api AirPlay watcher. `status` is
+the connection (`connected`, `connecting`, `unreachable`, `needs_pairing`) and
+`state` the playback (`playing`, `paused`, `idle`, `stopped`); track fields are
+present only while connected. Apple TVs need AirPlay pairing before they report.
+
 Media Doctor owns repair and compression. For a movie, use `media_compress
 {tmdb_id}` with the TMDB ID from `media_search` (Switchboard checks the movie's
 library folder against the owner's `compress_roots` before anything is queued),

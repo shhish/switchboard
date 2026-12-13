@@ -66,6 +66,26 @@ SHOW_SEASON = obj(
     ("season", "episodes_planned", "aired", "in_library", "watched", "complete", "missing_aired"),
 )
 
+AIRPLAY_LIMIT = 30
+AIRPLAY_FIELDS = (
+    "id",
+    "name",
+    "model",
+    "status",
+    "state",
+    "title",
+    "artist",
+    "album",
+    "genre",
+    "series",
+    "media_type",
+    "app",
+    "app_id",
+    "position_s",
+    "duration_s",
+    "updated_at",
+)
+
 
 def show_invalid():
     raise CapabilityError("backend_invalid", "Invalid show detail response")
@@ -740,6 +760,40 @@ def register(registry):
                 for row in history.get("history", [])[:10]
             ],
             "truncated": len(rows) > 20 or len(history.get("history", [])) > 10,
+        }
+
+    @registry.declare(
+        "media_airplay_now_playing",
+        "HomePod and Apple TV now playing",
+        "HomePod and Apple TV now playing, by room. Use when checking what plays on HomePods or "
+        "Apple TVs, for example to drive lights or a display. Requires media read access and the "
+        "media-api AirPlay watcher. Returns each device's connection, state, track, app and "
+        "position; unpaired Apple TVs report needs_pairing.",
+        scope="media:read",
+        service="media",
+        output_schema=output(
+            devices=array(selected(AIRPLAY_FIELDS)),
+            scanned_at={"type": ["string", "null"]},
+            watcher_error={"type": ["string", "null"]},
+            truncated={"type": "boolean"},
+        ),
+        # Live playback is transient; nothing here is worth remembering.
+        memory=None,
+    )
+    async def airplay_now_playing(core, client, args):
+        data = await core.backends.get("media", "/airplay/now-playing")
+        rows = data.get("devices") if isinstance(data, dict) else None
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise CapabilityError("backend_invalid", "Invalid AirPlay response")
+        if data.get("enabled") is False:
+            raise CapabilityError("backend_down", "media: AirPlay watcher is turned off")
+        error, scanned = data.get("error"), data.get("scanned_at")
+        return {
+            "status": "ok",
+            "devices": [pick(row, AIRPLAY_FIELDS) for row in rows[:AIRPLAY_LIMIT]],
+            "scanned_at": scanned if isinstance(scanned, str) else None,
+            "watcher_error": sanitize_text(error, 60) if isinstance(error, str) else None,
+            "truncated": len(rows) > AIRPLAY_LIMIT,
         }
 
     @registry.declare(

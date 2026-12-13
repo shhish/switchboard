@@ -5,6 +5,14 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## HomePod and Apple TV now playing (2026-12-13)
+
+- [x] `media_airplay_now_playing` reads what each HomePod and Apple TV plays,
+  by room, from media-api's AirPlay watcher (pyatv push updates, no pairing
+  for HomePods).
+- [ ] Pair the Apple TVs so they report too, and an event stream so routines
+  can react to playback changes without polling.
+
 ## Apple Music library and playback (2026-12-12)
 
 - [x] Python `music_*` tools for reports, search, playlists, track updates, artwork
