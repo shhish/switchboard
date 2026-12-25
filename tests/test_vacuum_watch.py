@@ -37,7 +37,8 @@ class FakeEngine:
 def make(now=1_000_000.0):
     backends, engine = FakeBackends(), FakeEngine()
     config = SimpleNamespace(backends={"roborock": {"enabled": True}})
-    core = SimpleNamespace(backends=backends, routines=engine, config=config)
+    changes = SimpleNamespace(topics=[], bump=lambda topic: changes.topics.append(topic))
+    core = SimpleNamespace(backends=backends, routines=engine, config=config, changes=changes)
     return VacuumWatch(core, clock=lambda: now), backends, engine
 
 
@@ -46,6 +47,7 @@ async def test_mirrors_running_state_only_on_change():
     await watch.tick()
     await watch.tick()
     assert backends.writes == [("home", "/states/vacuum-running", "PUT", {"on": False})]
+    assert watch.core.changes.topics == ["vacuum"]  # The second, unchanged tick is not news.
     backends.status = {"active": True}
     await watch.tick()
     assert backends.writes[-1] == ("home", "/states/vacuum-running", "PUT", {"on": True})

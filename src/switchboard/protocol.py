@@ -75,7 +75,39 @@ def server_instructions(names):
         for prefix, description in DOMAIN_MAP.items()
         if any(name.startswith(prefix) for name in names)
     ]
-    return INSTRUCTIONS + "\n\nSearch prefixes:\n" + "\n".join(domains)
+    instructions = INSTRUCTIONS
+    optional = {
+        "memory_brief": (
+            "Read memory_brief (or memory://brief/<domain>) at the start of domain work; "
+            "memory_remember durable cross-agent facts, never secrets or transcripts. "
+        ),
+        "approvals_confirm": (
+            "approvals_confirm requires trusted policy and your own grant after actual human "
+            "confirmation. "
+        ),
+        "orb_": (
+            "For Orb cards use a unique card_id and retry only identical content. Subscribe to "
+            "card.answered before asking and voice.transcribed before listening; refresh before "
+            "refreshBefore and deduplicate eventId. Confirm consequential actions with the human. "
+        ),
+        "jobs_get": "Wait for jobs with jobs_get wait_s; queued/running is not success. ",
+    }
+    for name, sentence in optional.items():
+        present = any(n.startswith("orb_") for n in names) if name == "orb_" else name in names
+        if not present:
+            instructions = instructions.replace(sentence, "")
+    diagnostics = (
+        "Use ops_switchboard_status on failure and switchboard_report_issue for bugs or "
+        "missing capabilities."
+    )
+    if "ops_switchboard_status" not in names or "switchboard_report_issue" not in names:
+        available = []
+        if "ops_switchboard_status" in names:
+            available.append("Use ops_switchboard_status on failure.")
+        if "switchboard_report_issue" in names:
+            available.append("Use switchboard_report_issue for bugs or missing capabilities.")
+        instructions = instructions.replace(diagnostics, " ".join(available)).rstrip()
+    return instructions + "\n\nSearch prefixes:\n" + "\n".join(domains)
 
 
 def error_response(
@@ -295,8 +327,8 @@ class Protocol:
                     if key != "events"
                 },
                 "serverInfo": dict(SERVER_INFO),
-                "instructions": server_instructions(
-                    tool["name"] for tool in await self.core.mcp_tools(client)
+                "instructions": self.instructions(
+                    client, (tool["name"] for tool in await self.core.mcp_tools(client))
                 ),
             }
         if method == "server/discover" and modern:
@@ -305,8 +337,8 @@ class Protocol:
                 "supportedVersions": list(SUPPORTED_VERSIONS),
                 "capabilities": await self.core.mcp_capabilities(client),
                 "_meta": {SERVER_INFO_KEY: dict(SERVER_INFO)},
-                "instructions": server_instructions(
-                    tool["name"] for tool in await self.core.mcp_tools(client)
+                "instructions": self.instructions(
+                    client, (tool["name"] for tool in await self.core.mcp_tools(client))
                 ),
             }
         if method == "ping":
@@ -362,6 +394,17 @@ class Protocol:
                 "isError": value.get("status") == "error",
             }
         raise ProtocolError(-32601, "Method not found")
+
+    def instructions(self, client, names):
+        text = server_instructions(names)
+        try:
+            cap = self.core.registry.capabilities["ops_alerts_status"]
+            if self.core.policy.allowed(client, cap):
+                summary = self.core.monitor.discovery_summary()
+                text += "\n\n" + summary
+        except Exception:
+            pass  # Stored context is optional; never fail or probe during discovery.
+        return text
 
     @staticmethod
     def only(params, allowed):

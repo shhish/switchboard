@@ -160,6 +160,10 @@ monitor:
   slow_failures_before_alert: 10
   reminder_hours: 6
   storage_reminder_hours: 24
+  # Optional: one Slate work card per alerted probe, reminders and recovery notes.
+  # Off when absent. The repo must be in allowlists.git.write_repos.
+  # alert_cards:
+  #   repo: homelab-ops
   recovery_alerts: true
   # Check external volume ROOTS in fresh children every five minutes (20s budget each).
   # Replace these examples privately; an empty list leaves privacy-prompts unknown.
@@ -357,6 +361,15 @@ backends:
 # is disabled; notification delivery additionally needs monitor.enabled + alerts.
 storage:
   enabled: false
+  # storage_breakdown scans allocated space as a cancellable job (ops:diagnose).
+  # Internal Data defaults: ~, /private/var/folders, /private/tmp, /Library/Caches,
+  # /opt. Other local volumes default to their mount point. Protected home folders,
+  # symlinks and nested mounts are always skipped, even with custom roots.
+  # Override roots per storage_status container/volume label in private config:
+  # breakdown:
+  #   roots:
+  #     disk-0123456789abcdef0123: [/Volumes/ExampleData]
+  # Results cache for 1 h; refresh forces a scan, limited to 90 s / 3 million entries.
   warn_percent: 90
   critical_percent: 95
   warn_days_to_full: 14

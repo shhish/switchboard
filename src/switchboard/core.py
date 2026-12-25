@@ -70,6 +70,7 @@ class Core:
         self.elevate = Elevate(config.elevate["socket"])
         self.root_actions = RootActions(self)
         self.probes = HealthProbes(config)
+        self.probes.changed = lambda: self.changes.bump("services")
         self.alerts = AlertDelivery(config, self.storage)
         self.watches = Watches(self)
         self.monitor = Monitor(
@@ -83,6 +84,9 @@ class Core:
         self.services = Services(self)
         self.disk_health = DiskHealth(self)
         self.monitor.disk_health = self.disk_health
+        from .storage_breakdown import StorageBreakdown
+
+        self.storage_breakdown = StorageBreakdown(self)
         self.context = OwnerContext(self)
         self.memory = Memory(self)
         from .memory_reflection import record_incident
@@ -161,6 +165,11 @@ class Core:
                         await self.board.prune_root_asks()
                 except Exception:
                     log.warning("Could not retire expired root asks")
+            # Last: it can take seconds, and nothing above should wait for it.
+            try:
+                await asyncio.to_thread(self.audit.compress_oldest)
+            except Exception:
+                log.warning("Could not compress an old audit log")
             await asyncio.sleep(600)
 
     async def close(self):

@@ -4,6 +4,10 @@ from aiohttp import web
 
 from .server import create_app
 
+# Waiting calls (sb wait, git_ci_wait) hold a request open for up to 50 s. They retry, so a
+# restart must not wait for them: on 2026-12-25 one kept a deploy down past its health check.
+SHUTDOWN_S = 3  # aiohttp spends it twice: once waiting, once cancelling
+
 
 def application(core):
     app = create_app(core)
@@ -12,7 +16,11 @@ def application(core):
 
         async def listener(_):
             runner = web.AppRunner(
-                public_app(core), access_log=None, handler_cancellation=True, tcp_keepalive=False
+                public_app(core),
+                access_log=None,
+                handler_cancellation=True,
+                tcp_keepalive=False,
+                shutdown_timeout=SHUTDOWN_S,
             )
             try:
                 await runner.setup()
@@ -35,4 +43,5 @@ def serve(core):
         print=None,
         handler_cancellation=True,
         tcp_keepalive=False,
+        shutdown_timeout=SHUTDOWN_S,
     )

@@ -193,17 +193,3 @@ def create_app(core):
 
     app.cleanup_ctx.append(lifecycle)
     return app
-
-
-def serve(core):
-    web.run_app(
-        create_app(core),
-        host="127.0.0.1",
-        port=core.config.port,
-        access_log=None,
-        print=None,
-        handler_cancellation=True,
-        # TCP keepalive is pointless on loopback, and setting it on a socket the client
-        # already closed raised EINVAL tracebacks into the error log on every such accept.
-        tcp_keepalive=False,
-    )

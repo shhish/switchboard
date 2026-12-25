@@ -99,7 +99,7 @@ async def git_api(core, config):
         assert request.headers.get("Authorization") == "token " + credential
         path = request.path.removeprefix("/api/v1")
         payload = (
-            await request.json() if request.method == "POST" and request.can_read_body else None
+            await request.json() if request.method != "GET" and request.can_read_body else None
         )
         calls.append(
             {
@@ -157,10 +157,18 @@ async def git_api(core, config):
                 state["tags"][payload["tag_name"]] = payload
                 return web.json_response(payload, status=201)
             pytest.fail("Unexpected Gitea mutation: " + suffix)
+        if request.method == "PATCH" and suffix == "/pulls/1":
+            state["pr"].update(payload)
+            return web.json_response(state["pr"], status=201)
         assert request.method == "GET"
+        if suffix.startswith("/git/commits/"):
+            found = state.get("refs", {}).get(suffix.removeprefix("/git/commits/"))
+            return web.json_response({"sha": found}) if found else web.Response(status=404)
         if not suffix:
             return web.json_response(state["repos"][0])
         if suffix.startswith("/branches/"):
+            if suffix.removeprefix("/branches/") in state.get("refs", {}):
+                return web.Response(status=404)
             return web.json_response({"name": suffix[10:], "commit": {"id": state["branch_sha"]}})
         if suffix == "/pulls":
             return web.json_response(paged(request, state["prs"]))
@@ -1737,3 +1745,34 @@ async def test_landing_uses_the_repository_merge_style(git_api, style, asked, ex
     assert result["status"] == "merged"
     merge = [c for c in writes(git_api) if c["path"].endswith("/merge")]
     assert merge[0]["payload"]["Do"] == expected
+
+
+async def test_pr_update_edits_only_the_given_fields_of_an_open_pr(git_api):
+    _, state, calls = git_api
+    result = await call(git_api, "pr_update", repo="project", number=1, title="fix: clear title")
+    assert result["pr"]["title"] == "fix: clear title"
+    patches = [c for c in calls if c["method"] == "PATCH"]
+    assert [c["payload"] for c in patches] == [{"title": "fix: clear title"}]
+    empty = await call(git_api, "pr_update", repo="project", number=1)
+    assert empty["error"]["code"] == "invalid_arguments"
+    state["pr"]["state"] = "closed"
+    closed = await call(git_api, "pr_update", repo="project", number=1, body="late")
+    assert closed["error"]["code"] == "git_update_denied"
+    denied = await git_api[0].call(
+        "dot", "git_pr_update", {"repo": "project", "number": 1, "title": "x"}
+    )
+    assert denied["error"]["code"] == "scope_denied"
+    assert len([c for c in calls if c["method"] == "PATCH"]) == 1
+
+
+async def test_short_shas_and_tags_resolve_to_the_full_commit(git_api):
+    _, state, _ = git_api
+    state["refs"] = {A[:12]: A, "v1.0.0": A}
+    for ref in state["refs"]:
+        waited = await call(git_api, "ci_wait", repo="project", ref=ref)
+        assert waited["sha"] == A and waited["state"] == "success"
+    tagged = await call(
+        git_api, "tag_create", repo="project", tag="v1.2.3", target=A[:12], message="Release"
+    )
+    assert tagged["sha"] == A
+    assert writes(git_api)[-1]["payload"]["target"] == A

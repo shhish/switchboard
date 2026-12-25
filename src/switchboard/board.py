@@ -549,7 +549,7 @@ class Board:
                 )
         return self.summary(issue, repo, column)
 
-    async def add(self, client, args):
+    async def add(self, client, args, *, on_created=None, existing_card=None, final_line=None):
         repo = self.repo(args.get("repo"))
         self.core.policy.require_git_repo(repo)
         if client == "things":
@@ -562,6 +562,31 @@ class Board:
         column = args.get("column", "Ideas")
         async with self._write_lock:
             board, rows, partial = await self.snapshot()
+            if existing_card:
+                full, number = self.reference(existing_card)
+                self.core.policy.require_git_repo(full)
+                if full != repo:
+                    raise CapabilityError("resource_denied", "Card repository changed")
+                for issue, attached_repo, current in rows:
+                    if attached_repo == repo and issue["number"] == number:
+                        return {
+                            "status": "ok",
+                            **self.summary(issue, repo, current),
+                            "duplicate": True,
+                        }
+                if partial:
+                    raise CapabilityError("backend_invalid", "gitea: membership scan truncated")
+                issue = mapping(await self.api.request(f"{self.git.path(repo)}/issues/{number}"))
+                issue = await self.read_issue(repo, number, positive(issue.get("id")))
+                await self.api.request(
+                    f"{board['prefix']}/columns/{board['columns'][column]}/issues/{issue['id']}",
+                    method="POST",
+                )
+                return {
+                    "status": "ok",
+                    **self.record(issue, repo, column, client),
+                    "duplicate": True,
+                }
             for issue, full, current in rows:
                 if (
                     full == repo
@@ -573,18 +598,24 @@ class Board:
                 raise CapabilityError(
                     "backend_invalid", "gitea: duplicate scan truncated; no issue created"
                 )
-            body = args.get("body", "")
+            body = args.get("body", "") + f"\n\n_Added by {client} via Switchboard._"
+            if final_line is not None:
+                body += "\n\n" + final_line
             issue = mapping(
                 await self.api.request(
                     self.git.path(repo) + "/issues",
                     method="POST",
                     payload={
                         "title": args["title"],
-                        "body": f"{body}\n\n_Added by {client} via Switchboard._",
+                        "body": body,
                     },
                 )
             )
             positive(issue.get("number"))
+            if on_created is not None:
+                # Persist the reference before attachment: a failed attach must not
+                # create another issue on the monitor's next cycle.
+                on_created(f"{repo}#{issue['number']}")
             await self.api.request(
                 f"{board['prefix']}/columns/{board['columns'][column]}/issues/{positive(issue.get('id'))}",
                 method="POST",
@@ -614,7 +645,7 @@ class Board:
                 invalid()
             return {"status": "ok", **self.record(updated, repo, column, client)}
 
-    async def move(self, client, args):
+    async def move(self, client, args, *, unclaimed_only=False):
         repo, number = self.reference(args["card"])
         self.core.policy.require_git_repo(repo)
         column, note = args["column"], args.get("note")
@@ -626,6 +657,8 @@ class Board:
         async with self._write_lock:
             board, issue, _ = await self.lookup(repo, number)
             shape = self.shape_update(args, issue["id"])
+            if unclaimed_only and self.summary(issue, repo, column)["claimed_by"]:
+                return {"status": "ok", **self.summary(issue, repo, column)}
             # Move before closing/reopening, so failed moves do not change issue state.
             await self.api.request(
                 f"{board['prefix']}/issues/{issue['id']}/move",

@@ -36,16 +36,23 @@ def ask_verdict(result):
 async def wait(args, call, *, clock=time.monotonic, sleep=asyncio.sleep):
     """`call(capability, arguments)` returns the tool's JSON. Returns (exit code, result)."""
     deadline = clock() + args.timeout
-    kind, job_id = args.kind, getattr(args, "job_id", None)
-    if kind == "land":
-        started = await call("git_pr_land", {"repo": args.repo, "number": args.number})
-        if "error" in started:
-            return 1, started
-        job_id = started["job_id"]
+    kind, job_id = args.kind, args.job_id if args.kind == "job" else None
     result = {"status": "error", "error": {"code": "timeout", "message": "Nothing answered yet"}}
     while (left := deadline - clock()) > 0:
         slice_s = max(1, min(SLICE_S, int(left)))
-        if kind in ("job", "land"):
+        if kind == "land" and job_id is None:
+            # Starting is safe to repeat: landing reads the PR afresh and treats a merged
+            # one as done, so a stalled Gitea or a restart here only costs a retry.
+            request = (
+                "git_pr_land",
+                {
+                    "repo": args.repo,
+                    "number": args.number,
+                    "timeout_s": max(60, min(3600, int(left))),
+                },
+            )
+            verdict = None
+        elif kind in ("job", "land"):
             request = "jobs_get", {"job_id": job_id, "wait_s": slice_s}
             verdict = job_verdict
         elif kind == "ci":
@@ -74,6 +81,9 @@ async def wait(args, call, *, clock=time.monotonic, sleep=asyncio.sleep):
         result = answer
         if "error" in answer:
             return 1, answer
+        if verdict is None:
+            job_id = answer["job_id"]
+            continue
         if (good := verdict(answer)) is not None:
             return (0 if good else 1), answer
         if clock() - began < 1:

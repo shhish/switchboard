@@ -201,7 +201,9 @@ class AlertDelivery:
         rows = self.db.execute(
             "SELECT * FROM alert_outbox WHERE delivered_at IS NULL AND failed_at IS NULL "
             "AND superseded_at IS NULL "
-            "AND (next_attempt_at<=? OR created_at<=?) ORDER BY created_at LIMIT 100",
+            # Phone pushes first: email can take a minute and must not hold an urgent one.
+            "AND (next_attempt_at<=? OR created_at<=?) "
+            "ORDER BY channel='email', created_at LIMIT 100",
             (now, now - MAX_AGE_S),
         ).fetchall()
         for row in rows:

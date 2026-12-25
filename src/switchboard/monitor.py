@@ -79,6 +79,9 @@ class Monitor:
         self.clock_sample = None
         self.grace_until = 0
         self.heartbeat_clock = None
+        from .alert_cards import AlertCards
+
+        self.alert_cards = AlertCards(self)
 
     async def start(self):
         if self.config.monitor["enabled"]:
@@ -169,6 +172,10 @@ class Monitor:
             if prompts is not None:
                 self.schedule_privacy_reset()
             self.schedule_auto_restarts(time.time())
+            try:
+                await self.alert_cards.evaluate()
+            except Exception:
+                pass  # Slate/database failures never interrupt health or notifications.
             await self.heartbeat()
         tasks = []
         for name, callback in (
@@ -522,9 +529,12 @@ class Monitor:
                 self.emit("service.down", name)
             if kind and not self.silenced(name, now) and self.notice(probe, state, kind, now):
                 state.update(alerted=1, last_alert_at=now)
+                self.alert_cards.notice(probe, state, kind, now, reason)
         elif status == "up":
             if state["down_since"] is not None and (state["alerted"] or state["notified"]):
                 self.emit("service.recovered", name)
+            if state["alerted"] or state["notified"]:
+                self.alert_cards.notice(probe, state, "recovery", now)
             if (state["alerted"] or state["notified"]) and self.config.monitor["recovery_alerts"]:
                 self.notice(probe, state, "recovery", now)
             if state["down_since"] is not None:
@@ -735,6 +745,32 @@ class Monitor:
         with self.db:
             self.db.execute("DELETE FROM monitor_silence WHERE name=?", (name,))
         return {"status": "ok", "probe": name}
+
+    def discovery_summary(self):
+        """Read stored incidents only: no probes, delivery status or backend calls."""
+        from .domains.common import sanitize_text
+
+        now = time.time()
+        rows = self.db.execute(
+            "SELECT name,status,down_since FROM monitor_state AS m "
+            "WHERE alerted=1 AND down_since IS NOT NULL AND NOT EXISTS "
+            "(SELECT 1 FROM monitor_silence AS s WHERE s.until>? "
+            "AND (s.name=m.name OR s.name='all')) ORDER BY name",
+            (now,),
+        ).fetchall()
+        if not rows:
+            return "Right now: no alerts firing."
+        stamp = datetime.fromtimestamp(now, UTC).isoformat(timespec="seconds")
+        parts = []
+        for row in rows[:5]:
+            since = datetime.fromtimestamp(row["down_since"], UTC).isoformat(timespec="seconds")
+            parts.append(
+                f"{sanitize_text(row['name'], 45)} {sanitize_text(row['status'], 10)} since {since}"
+            )
+        suffix = f"; +{len(rows) - 5} more" if len(rows) > 5 else ""
+        return (
+            f"Right now (as of {stamp}): {len(rows)} alert(s) firing: " + "; ".join(parts) + suffix
+        )
 
     def status(self):
         last = last_cycle_at(self.db)

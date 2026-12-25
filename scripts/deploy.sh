@@ -23,7 +23,8 @@ PYTHON="${SWITCHBOARD_PYTHON:-/opt/homebrew/opt/python@3.15/bin/python3.15}"
 KEEP=5
 
 health() {
-  for _ in $(seq 1 20); do
+  # A busy Mac (load 86 on 2026-12-25) needs far longer than usual to start Python.
+  for _ in $(seq 1 90); do
     curl -fsS -m 2 http://127.0.0.1:18800/health >/dev/null 2>&1 && return 0
     sleep 1
   done

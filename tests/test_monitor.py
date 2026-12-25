@@ -492,6 +492,7 @@ def test_valid_monitor_and_alert_config_load(config):
         "privacy_log_detail": False,
         "privacy_reset": {"enabled": False},
         "auto_restart": {"enabled": False},
+        "alert_cards": {},
     }
     assert loaded.alerts["ntfy"]["url_file"].startswith("/")
     assert loaded.probes[0]["alert"] is False

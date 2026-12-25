@@ -119,6 +119,23 @@ class Git:
         )
         return sha(mapping(data.get("commit")).get("id"))
 
+    async def commit_sha(self, repo, ref):
+        """The full commit SHA for a branch, a tag, or a full or shortened SHA."""
+        if SHA.fullmatch(ref):
+            return ref.lower()
+        try:
+            return await self.branch_sha(repo, ref)
+        except CapabilityError as exc:
+            if exc.code != "not_found":
+                raise
+        data = mapping(
+            await self.api.request(
+                self.path(repo) + "/git/commits/" + quote(ref, safe=""),
+                params={"stat": "false", "files": "false", "verification": "false"},
+            )
+        )
+        return sha(data.get("sha"))
+
     async def runs(self, repo, params=None, cap=200):
         return await self.api.pages(
             self.path(repo) + "/actions/runs", params=params, key="workflow_runs", cap=cap
@@ -594,10 +611,7 @@ class Git:
                 data = mapping(await self.api.request(path))
                 row = self.pr_row(repo, data)
                 return row["head_sha"]
-            ref = args["ref"]
-            if SHA.fullmatch(ref):
-                return ref.lower()
-            return await self.branch_sha(repo, ref)
+            return await self.commit_sha(repo, args["ref"])
 
         async def read():
             return await self.ci(repo, await resolve_head())
@@ -676,6 +690,18 @@ class Git:
         if type(data.get("id")) is not int:
             invalid()
         return {"status": "done", "repo": repo, "number": args["number"], "comment_id": data["id"]}
+
+    async def pr_update(self, args):
+        changes = {key: args[key] for key in ("title", "body") if key in args}
+        if not changes:
+            raise CapabilityError("invalid_arguments", "Give a title, a body or both")
+        repo = self.repo(args["repo"])
+        self.require_write(repo)
+        path = self.path(repo) + f"/pulls/{args['number']}"
+        if self.pr_row(repo, await self.api.request(path))["state"] != "open":
+            raise CapabilityError("git_update_denied", "PR must be open")
+        data = await self.api.request(path, method="PATCH", payload=changes)
+        return {"status": "done", "pr": self.pr_row(repo, data)}
 
     async def pr_merge(self, args, *, expected_head=None):
         repo = self.repo(args["repo"])
@@ -981,7 +1007,7 @@ class Git:
         target = args.get("target") or (await self.info(repo)).get("default_branch")
         if not isinstance(target, str) or not target:
             invalid()
-        commit = target.lower() if SHA.fullmatch(target) else await self.branch_sha(repo, target)
+        commit = await self.commit_sha(repo, target)
         self.gate(await self.ci(repo, commit))
         # Send the resolved SHA, never a movable branch or tag name.
         await self.api.request(

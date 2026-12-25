@@ -2,6 +2,7 @@
 
 DEFAULT_STORAGE = {
     "enabled": False,
+    "breakdown": {"roots": {}},
     "warn_percent": 90,
     "critical_percent": 95,
     "warn_days_to_full": 14,
@@ -38,4 +39,30 @@ def storage_settings(value):
         raise ValueError("Storage thresholds must be ordered")
     if result["warn_free_gb"] and result["critical_free_gb"] >= result["warn_free_gb"]:
         raise ValueError("Storage thresholds must be ordered")
+    import re
+    from pathlib import Path
+
+    breakdown = result["breakdown"]
+    if not isinstance(breakdown, dict) or set(breakdown) - {"roots"}:
+        raise ValueError("Invalid storage breakdown fields")
+    roots = breakdown.get("roots", {})
+    if not isinstance(roots, dict) or len(roots) > 128:
+        raise ValueError("Invalid storage breakdown roots")
+    for label, paths in roots.items():
+        if not isinstance(label, str) or not re.fullmatch(r"disk-[a-f0-9]{20}", label):
+            raise ValueError("Storage breakdown roots require a storage_status label")
+        if (
+            not isinstance(paths, list)
+            or not 1 <= len(paths) <= 16
+            or any(
+                not isinstance(p, str)
+                or not 1 <= len(p) <= 1024
+                or not Path(p).expanduser().is_absolute()
+                or ".." in Path(p).parts
+                or any(ord(c) < 32 or ord(c) == 127 for c in p)
+                for p in paths
+            )
+        ):
+            raise ValueError("Storage breakdown roots must be absolute paths (up to 16)")
+    result["breakdown"] = {"roots": dict(roots)}
     return result

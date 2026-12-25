@@ -9,7 +9,16 @@ import asyncio
 import uuid
 
 # Topic -> the read tool whose policy decides who may watch it.
-TOPICS = {"home_variables": "home_variables", "duet": "duet_todos"}
+TOPICS = {
+    "home_variables": "home_variables",
+    "duet": "duet_todos",
+    "services": "ops_health",
+    "vacuum": "vacuum_status",
+    "board": "board_list",
+}
+# Successful writes by tool prefix. Gitea can also change the board directly, so its
+# readers keep a maximum age.
+WRITES = {"duet_": "duet", "board_": "board", "vacuum_": "vacuum"}
 MAX_WAIT_S = 25
 
 
@@ -28,9 +37,10 @@ class Changes:
         self.moved = asyncio.Event()
 
     def wrote(self, capability):
-        """Every successful write through Core; Duet's queues have no other writer."""
-        if capability.startswith("duet_"):
-            self.bump("duet")
+        """Every successful write through Core."""
+        for prefix, topic in WRITES.items():
+            if capability.startswith(prefix):
+                self.bump(topic)
 
     def visible(self, client):
         capabilities = self.core.registry.capabilities

@@ -9,10 +9,12 @@ whatever field it arrives in.
 """
 
 import contextlib
+import gzip
 import hashlib
 import json
 import os
 import re
+import shutil
 import time
 from datetime import UTC, date, datetime, timedelta
 
@@ -563,10 +565,36 @@ class Audit:
 
     def prune_files(self, today):
         keep_after = today - timedelta(days=RETENTION_DAYS)
-        for old in self.log_dir.glob("audit-*.jsonl"):
+        for old in self.log_dir.glob("audit-*.jsonl*"):
             with contextlib.suppress(ValueError, OSError):
-                if date.fromisoformat(old.stem[len("audit-") :][:10]) < keep_after:
+                if date.fromisoformat(old.name[len("audit-") :][:10]) < keep_after:
                     old.unlink()
+
+    def compress_oldest(self, today=None):
+        """Gzip the oldest finished day's file, one per call; days are about 20 times smaller.
+
+        Runs in a worker thread: it touches files only, never the database."""
+        today = today or datetime.now(UTC).date()
+        for path in sorted(self.log_dir.glob("audit-*.jsonl")):
+            try:
+                day = date.fromisoformat(path.name[len("audit-") :][:10])
+            except ValueError:
+                continue
+            if day >= today - timedelta(days=2):
+                continue
+            target = path.with_name(path.name + ".gz")
+            partial = path.with_name(path.name + ".gz.partial")
+            partial.unlink(missing_ok=True)
+            fd = os.open(partial, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as raw, open(path, "rb") as source:
+                with gzip.GzipFile(fileobj=raw, mode="wb", filename="", mtime=0) as packed:
+                    shutil.copyfileobj(source, packed, 1024 * 1024)
+                raw.flush()
+                os.fsync(raw.fileno())
+            os.replace(partial, target)
+            path.unlink()  # Only after the complete copy is in place.
+            return target
+        return None
 
     # -- migration -------------------------------------------------------------
 

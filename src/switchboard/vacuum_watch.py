@@ -39,6 +39,7 @@ class VacuumWatch:
         self.task = None
         self.seq = None
         self.running = None
+        self.status = None
         self.wear_checked = 0.0
 
     @property
@@ -73,6 +74,11 @@ class VacuumWatch:
 
     async def tick(self):
         status = await self.core.backends.get("roborock", "/status")
+        if isinstance(status, dict):
+            current = {key: value for key, value in status.items() if key != "updated_at"}
+            if current != self.status:
+                self.status = current
+                self.core.changes.bump("vacuum")
         if isinstance(status, dict) and isinstance(status.get("active"), bool):
             await self.mirror(status["active"])
         await self.read_events()

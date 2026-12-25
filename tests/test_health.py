@@ -467,7 +467,11 @@ async def test_cortex_auth_discovery_and_denials(server, config):
     } | {
         name
         for name in core.registry.capabilities
-        if name.startswith(("weather_", "storage_"))
+        if (
+            name.startswith(("weather_", "storage_"))
+            and core.registry.capabilities[name].scope == "ops:read"
+        )
+        or name.startswith("weather_")
         or (
             name.startswith(("git_", "memory_"))
             and core.registry.capabilities[name].scope in ("git:read", "memory:read")

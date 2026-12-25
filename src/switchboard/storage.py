@@ -37,6 +37,10 @@ class Storage:
             CREATE TABLE IF NOT EXISTS board_things_imports (
                 things_id TEXT PRIMARY KEY, card TEXT NOT NULL, imported_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS storage_breakdown_cache (
+                label TEXT PRIMARY KEY, sampled_at REAL NOT NULL, depth INTEGER NOT NULL,
+                limit_count INTEGER NOT NULL, payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS storage_samples (
                 label TEXT NOT NULL, bucket INTEGER NOT NULL, sampled_at REAL NOT NULL,
                 used_bytes INTEGER NOT NULL, total_bytes INTEGER NOT NULL,
@@ -49,6 +53,13 @@ class Storage:
             );
             CREATE TABLE IF NOT EXISTS storage_inventory (
                 host TEXT PRIMARY KEY, sampled_at REAL NOT NULL, payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS monitor_alert_cards (
+                name TEXT PRIMARY KEY, title TEXT NOT NULL, card TEXT, created_at REAL,
+                incident_id TEXT NOT NULL, down_since REAL NOT NULL,
+                status TEXT NOT NULL, reason TEXT NOT NULL, notice_at REAL NOT NULL,
+                handled_at REAL, recovered_at REAL, recovery_commented INTEGER NOT NULL DEFAULT 0,
+                recovery_done INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE IF NOT EXISTS monitor_state (
                 name TEXT PRIMARY KEY, status TEXT NOT NULL,

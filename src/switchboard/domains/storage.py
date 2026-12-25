@@ -165,3 +165,72 @@ def register(registry):
     )
     async def history(core, client, args):
         return core.disk_health.history(args["label"], args.get("days", 7))
+
+    @registry.declare(
+        "storage_breakdown",
+        "Biggest folders and files",
+        "Disk space breakdown by allocated folder and file size. Use when a drive is full, "
+        "before deleting anything. Requires ops:diagnose, enabled storage and a storage_status "
+        "label. Returns a cancellable job or one-hour cached scan, with largest folders/files, "
+        "usage, skipped protected paths and partial/error counts. APFS clones and hard links "
+        "can be counted more than once.",
+        obj(
+            {
+                "label": LABEL,
+                "depth": {"type": "integer", "minimum": 1, "maximum": 3},
+                "limit": {"type": "integer", "minimum": 5, "maximum": 30},
+                "refresh": {"type": "boolean"},
+            },
+            ("label",),
+        ),
+        scope="ops:diagnose",
+        tier="read",
+        timeout_s=10,
+        idempotent=True,
+        service="storage",
+        max_result_chars=100000,
+        output_schema=output(
+            job_id=string(128),
+            label=LABEL,
+            folders={
+                **array(
+                    obj(
+                        {
+                            "path": string(4096),
+                            "root": string(4096),
+                            "depth": NUM,
+                            "allocated_bytes": NUM,
+                        },
+                        ("path", "root", "depth", "allocated_bytes"),
+                    )
+                ),
+                "maxItems": 90,
+            },
+            files={
+                **array(
+                    obj(
+                        {
+                            "path": string(4096),
+                            "root": string(4096),
+                            "depth": NUM,
+                            "allocated_bytes": NUM,
+                        },
+                        ("path", "root", "depth", "allocated_bytes"),
+                    )
+                ),
+                "maxItems": 30,
+            },
+            scanned_bytes=NUM,
+            used_bytes=NUM,
+            free_bytes=NUM,
+            sampled_at=NUM,
+            volume_sampled_at=NUM,
+            partial={"type": "boolean"},
+            reason=NULL_TEXT,
+            errors={"type": "integer", "minimum": 0},
+            not_scanned=array(string(4096)),
+        ),
+        memory=MemorySubject("storage", arg_keys=("label",), result_paths=("label",)),
+    )
+    async def breakdown(core, client, args):
+        return await core.storage_breakdown.request(client, args)

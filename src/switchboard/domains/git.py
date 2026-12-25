@@ -327,6 +327,24 @@ def register(registry):
         hashes=("body",),
     )
     declare(
+        "git_pr_update",
+        "Edit Gitea pull request",
+        "Edit a Gitea pull request title or body. "
+        "Use when a title breaks the repo's convention or a description is out of date. "
+        "Requires git:write, an allowlisted repo and an open PR. Returns the PR; fields "
+        "you leave out stay as they are. A new title reruns CI where the workflow checks titles.",
+        {
+            "repo": REPO,
+            "number": ID,
+            "title": string(200),
+            "body": {"type": "string", "maxLength": 12000},
+        },
+        output(pr=PR),
+        required=("repo", "number"),
+        write=True,
+        hashes=("title", "body"),
+    )
+    declare(
         "git_pr_merge",
         "Merge green Gitea pull request",
         "Merge a Gitea pull request when CI is green. "
@@ -364,7 +382,7 @@ def register(registry):
         "Create a release tag on Gitea when CI is green. "
         "Use when releasing a snapshot-published repository after merge. Requires git:write "
         "and an allowlisted repo. Returns a new annotated semantic v-version tag pinned to a "
-        "CI-successful SHA; target is a branch or full SHA, defaulting to the default branch. "
+        "CI-successful SHA; target is a branch, tag or SHA, defaulting to the default branch. "
         "No overwrite.",
         {
             "repo": REPO,

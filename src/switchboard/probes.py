@@ -29,6 +29,8 @@ class HealthProbes:
         self.cached = None
         self.cached_at = 0
         self.lan_limit = asyncio.Semaphore(8)
+        self.changed = lambda: None  # Core connects this to the change feed.
+        self.statuses = None
 
     async def start(self):
         self.session = aiohttp.ClientSession(
@@ -74,6 +76,11 @@ class HealthProbes:
         if unknown:
             self.cached["summary"]["unknown"] = unknown
         self.cached_at = monotonic()
+        # Latency moves on every run; only a changed status is news.
+        statuses = [(row["name"], row["status"]) for row in services]
+        if statuses != self.statuses:
+            self.statuses = statuses
+            self.changed()
         return self.cached
 
     async def bounded_probe(self, probe):

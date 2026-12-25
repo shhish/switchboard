@@ -284,6 +284,17 @@ actual human confirmation collected by its harness, and only its own grant.
 Changed args, denied/expired grants and reused grants are rejected.
 Orb cards currently notify only; a card answer is not an implemented grant.
 
+When a disk is full, run `storage_breakdown` (`ops:diagnose`) before deleting
+anything. Use a local `storage_status` label, depth 1–3 (default 2), limit 5–30
+(default 15), and optional refresh. Wait for the returned job with `sb wait job <id>`; a
+second request during a scan returns the running job ID. Results cache for an
+hour. It reports allocated bytes, biggest folders at each depth and files at
+least 1 GiB. Protected home paths and nested mounts appear in `not_scanned`;
+partial scans report a budget reason and errors are counts only. APFS clones
+and hard links may be counted more than once. Used/free bytes come from the
+existing volume sample (`volume_sampled_at`); `sampled_at` dates the scan.
+
+
 When a result contains `job_id`, wait with `jobs_get {job_id, wait_s: 50}` until succeeded, failed or
 cancelled. A queued/running handle is not success. Use `jobs_cancel` only when
 cancellation is intended; future remote cancellation may require upstream support.

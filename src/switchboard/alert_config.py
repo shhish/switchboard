@@ -24,6 +24,7 @@ DEFAULT_MONITOR = {
     "privacy_reset": {"enabled": False},
     # Restart a hung service (restart: true in services) once its outage is confirmed.
     "auto_restart": {"enabled": False},
+    "alert_cards": {},
 }
 
 
@@ -93,6 +94,17 @@ def monitor_settings(value):
         raise ValueError("Privacy reset card must be repo#number or owner/repo#number")
     if reset.get("enabled") and not {"client", "card"} <= reset.keys():
         raise ValueError("Enabled privacy reset requires a client and card")
+    cards = result["alert_cards"]
+    if not isinstance(cards, dict) or (cards and set(cards) != {"repo"}):
+        raise ValueError("Alert cards require only repo")
+    if cards:
+        from .gitea import SLUG
+
+        if not isinstance(cards["repo"], str) or not re.fullmatch(
+            SLUG + r"(?:/" + SLUG + r")?", cards["repo"]
+        ):
+            raise ValueError("Alert card repo must be repo or owner/repo")
+    result["alert_cards"] = dict(cards)
     result["privacy_reset"] = {"enabled": False, **reset}
     auto = result["auto_restart"]
     if (

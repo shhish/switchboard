@@ -2,24 +2,25 @@
 
 # Switchboard
 
-**One set of hands in your house for every AI agent you use.**
-
-Ask Claude to wake the PS5. Ask Codex why Sonarr restarted at 3am. Ask ChatGPT to dim the bedroom lights.<br/>
-They all go through the same 250 tools, one rulebook and one audit log, running on your own Mac.
+**The tools my AI agents share.**
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![250 tools](https://img.shields.io/badge/tools-250-success?style=flat-square)
+![252 tools](https://img.shields.io/badge/tools-252-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#a-day-with-switchboard) · [Guard rails](#guard-rails) · [Quick start](#quick-start) · [All 250 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#what-using-it-looks-like) · [Permissions](#permissions) · [Quick start](#quick-start) · [All 252 tools](docs/CAPABILITIES.md)
 
 </div>
 
----
+I use Claude, Codex, ChatGPT and a couple of others, and I want all of them to be able to do things for me. Check my calendar. Add a movie to Plex. Turn off a light.
 
-## A day with Switchboard
+The usual way is to connect each app to each AI. For five of them that means doing the same setup five times, and again when the next one comes out. So I made one thing in the middle. Every AI connects to it, and it connects to everything I use.
+
+They all get the same 252 tools and the same rules, and it keeps a list of what each one did. For something like unlocking a door, it has to ask me first.
+
+## What using it looks like
 
 <p align="center">
   <picture>
@@ -29,7 +30,7 @@ They all go through the same 250 tools, one rulebook and one audit log, running 
 </p>
 <p align="center"><sub>A real conversation through Switchboard on 6 November 2026, lightly trimmed.</sub></p>
 
-More things you can ask:
+Other things I can ask:
 
 | You say… | …the agent calls | What happens |
 | --- | --- | --- |
@@ -49,38 +50,38 @@ More things you can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 250 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 252 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
 Hosted Claude and ChatGPT can connect through an optional [OAuth front door](docs/REMOTE.md), with each sign-in approved on your phone. It is off by default.
 
-Each agent gets its own token and its own permissions. House knowledge (which library is which, what "the bedroom lights" means, that the garage door needs a human) is kept here once, and every agent uses it.
+Because they all share it, they also share what they know. If I explain once what I mean by "the bedroom lights", every one of them knows.
 
 ## What it can do
 
-Every integration is optional. Turn on the ones you run. The [full tour](#the-full-tour) below has the details.
+You don't need all of this. Turn on the ones you use. There's more about each one [further down](#more-about-each-one).
 
 | Area | What it does |
 | --- | --- |
-| 🖥️ **Keep the servers alive**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts, logs, restarts and Homebrew updates for a Mac and a Raspberry Pi. |
-| 💾 **Watch the disks**<br/><sub>`storage_*` · 2 tools</sub> | Free space, days until full, and SMART warnings. |
-| 🎬 **Watch things**<br/><sub>`media_*` · 18 tools</sub> | Plex, Seerr and Tautulli: find, request, continue, and see what is playing where. |
-| 💡 **Run the house**<br/><sub>`home_*` `routines_*` · 55 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
-| 🧹 **Clean the floors**<br/><sub>`vacuum_*` · 6 tools</sub> | A Roborock by room name: start, pause, dock, map, history and worn parts. |
-| 🎮 **Play**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; launch or close a game. |
-| 🎵 **Listen**<br/><sub>`music_*` · 16 tools</sub> | Apple Music library reports, playlists, smart playlists, artwork and playback. |
-| ✅ **Get things done**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete. |
-| 📚 **Look things up**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Apple Notes, an Obsidian vault, recipes and books, and your own names for things. |
-| 🛡️ **Home network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home: what it blocked and for whom, allow or block a domain, pause it. |
-| 🌦️ **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
-| 🔀 **Ship code**<br/><sub>`git_*` · 13 tools</sub> | Gitea pull requests, CI logs and release tags; one call rebases, waits for CI and merges. |
-| 📋 **Work as a team**<br/><sub>`board_*` `agents_*` · 20 tools</sub> | One kanban board for you and every agent, claims on shared files, and messages between sessions. |
-| 🧠 **Remember**<br/><sub>`memory_*` · 11 tools</sub> | Facts and preferences every agent shares, with their source and a flag when they go stale. |
-| 🕵️ **Keep an eye on the agents**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A tamper-evident log of every call, and "why did that happen?" |
+| **Servers**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts, logs, restarts and Homebrew updates for a Mac and a Raspberry Pi. |
+| **Disks**<br/><sub>`storage_*` · 3 tools</sub> | Free space, what fills a disk, days until full, and SMART warnings. |
+| **Movies and TV**<br/><sub>`media_*` · 18 tools</sub> | Plex, Seerr and Tautulli: find, request, continue, and see what is playing where. |
+| **Home**<br/><sub>`home_*` `routines_*` · 55 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
+| **Vacuum**<br/><sub>`vacuum_*` · 6 tools</sub> | A Roborock by room name: start, pause, dock, map, history and worn parts. |
+| **PlayStation**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; launch or close a game. |
+| **Music**<br/><sub>`music_*` · 16 tools</sub> | Apple Music library reports, playlists, smart playlists, artwork and playback. |
+| **To-dos and calendar**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete. |
+| **Notes, recipes and books**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Apple Notes, an Obsidian vault, recipes and books, and your own names for things. |
+| **Network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home: what it blocked and for whom, allow or block a domain, pause it. |
+| **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
+| **Code**<br/><sub>`git_*` · 14 tools</sub> | Gitea pull requests, CI logs and release tags; one call rebases, waits for CI and merges. |
+| **A shared board**<br/><sub>`board_*` `agents_*` · 20 tools</sub> | One board for me and the agents, so two of them don't edit the same thing at once. |
+| **Memory**<br/><sub>`memory_*` · 11 tools</sub> | Things one of them learned that the others should know. |
+| **What the agents did**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A log of every call, and what led to it. |
 
 > [!NOTE]
-> Two of the clients are iPhone apps that aren't public: **Server** (answers questions and approves with Face ID) and **Duet** (to-dos). Without them, approve with `sb approve <id>` on the Mac, and leave `duet_*` and `elevate_*` out of your policy.
+> I also use two iPhone apps of mine with it that aren't public: Server, for approving things with Face ID, and Duet, for to-dos. Without them, approve with `sb approve <id>` on the Mac, and leave `duet_*` and `elevate_*` out of your policy.
 
 **Works with**
 
@@ -102,12 +103,12 @@ Every integration is optional. Turn on the ones you run. The [full tour](#the-fu
 ![AdGuard Home](https://img.shields.io/badge/AdGuard_Home-68BC71?style=flat-square&logo=adguard&logoColor=white)
 ![ntfy](https://img.shields.io/badge/ntfy-317F6F?style=flat-square&logo=ntfy&logoColor=white)
 
-## Guard rails
+## Permissions
 
 - **One token per agent.** A read-only reviewer can't restart anything. The phone assistant can dim lights but can't unlock doors.
 - **Approvals are exact.** A yes covers one agent, one tool and one set of arguments, once, then expires.
 - **The policy is a file you own.** Anything it doesn't mention is refused.
-- **No `exec`.** No shell, no raw HTTP passthrough, no Docker socket, no reboot, and nothing to do with money, ever.
+- **No `exec`.** No shell, no raw HTTP passthrough, no Docker socket, no reboot, and nothing to do with money.
 - **Service credentials stay in owner-only files.** Note contents never enter the audit log; agents must move any secrets they find straight into secure configuration.
 - **One signed macOS helper** holds the Calendar, Reminders, Things, Apple Notes, Music and network permissions, so terminals and agents don't need them.
 
@@ -129,10 +130,10 @@ chmod 600 ~/.config/switchboard/*.yaml
 
 Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deploying also links the [skills](skills/) and syncs one [rules block](docs/agent-rules.md) into Claude Code, Codex and Antigravity, so a new agent gets the tools and house rules in one step. Agents that read the MCP skills extension (Claude on the web, Claude Code, ChatGPT) also get the same skills straight from the server, with digests. [Setup](docs/SETUP.md) covers the macOS helper, the Pi agent, monitoring and rollback.
 
-## The full tour
+## More about each one
 
 <details>
-<summary><b>Keep the servers alive</b> · <code>ops_*</code></summary>
+<summary><b>Servers</b> · <code>ops_*</code></summary>
 
 - **Health checks** every minute, with alerts to your phone (ntfy) and email. Each check has its own timeout and threshold, so a slow USB-disk service doesn't page you at 2am. A service that refuses connections pages within minutes; one that only answers slowly (a busy Mac) has to stay stuck for 10 minutes first. Disk warnings repeat once a day, not every few hours. Silences end by themselves when the service recovers.
 - **A dead-man heartbeat** to a second machine, so you still hear about it when the whole server dies.
@@ -145,7 +146,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Watch things</b> · <code>media_*</code></summary>
+<summary><b>Movies and TV</b> · <code>media_*</code></summary>
 
 - Search and request movies and shows through Seerr, so your quality profiles and routing are kept.
 - Unwatched picks, continue watching, what's playing now, who watched what (Tautulli), what just arrived.
@@ -156,7 +157,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Play</b> · <code>console_*</code></summary>
+<summary><b>PlayStation</b> · <code>console_*</code></summary>
 
 - Is the PS5 on, resting or off? How hot is it, how full is the SSD, what's running?
 - Wake it and put it to rest with Sony's own Remote Play protocol, from the Pi on the same network.
@@ -164,7 +165,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Home network</b> · <code>dns_*</code></summary>
+<summary><b>Network</b> · <code>dns_*</code></summary>
 
 - What AdGuard Home on the Pi answered and blocked: totals, a per-day series, answer time, the most-blocked domains and the busiest devices.
 - Pause blocking for 1 to 120 minutes when a site is wrongly blocked; AdGuard turns it back on by itself. Resume early anytime.
@@ -172,7 +173,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Run the house</b> · <code>home_*</code></summary>
+<summary><b>Home</b> · <code>home_*</code></summary>
 
 - Lights, accessories and scenes through a HomeKit relay such as [HomeRelay](https://github.com/shhish/HomeRelay).
 - **Adaptive scenes** apply a look room by room, flag missing lights, and save the prior state for undo. Sync the current look to Apple Home for the Home app or Siri, with a backup before replacing an eligible Apple Home scene.
@@ -187,7 +188,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Work as a team</b> · <code>board_*</code> <code>agents_*</code> <code>git_*</code></summary>
+<summary><b>A shared board, and code</b> · <code>board_*</code> <code>agents_*</code> <code>git_*</code></summary>
 
 - **One board** in Gitea for your ideas and the agents' work. Each card has a one-line summary, a checklist and links to pull requests, designs and builds. A merged pull request closes its card.
 - **Questions for you:** yes/no, choice, text, form or plan, with pictures and evidence. The agent can wait for the answer or read it in its next session.
@@ -197,7 +198,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Ask first</b> · approvals and <code>elevate_*</code></summary>
+<summary><b>Asking me first</b> · approvals and <code>elevate_*</code></summary>
 
 - **Allow once:** a risky call returns `approval_required` with an ID. Approve it, and the agent repeats the same call; any other arguments are refused.
 - **Root commands:** a small native helper runs saved recipes or one exact command, only when your iPhone's Secure Enclave has signed that request after Face ID.
@@ -205,16 +206,16 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Clean the floors</b> · <code>vacuum_*</code></summary>
+<summary><b>Vacuum</b> · <code>vacuum_*</code></summary>
 
 - Start a Roborock in named rooms or the whole home, pause, resume, or send it to the dock.
 - Status, cleaning history, the room map, and hours left on brushes, filter and sensors.
 - Tells you when it gets stuck, the tank is empty or a run is done, and can show "vacuum running" in Apple Home.
-- Needs a small HTTP bridge to the robot running on the same Mac.
+- Talks to the robot through [roborock-bridge](https://github.com/shhish/roborock-bridge), running on the same Mac.
 </details>
 
 <details>
-<summary><b>Get things done</b> · <code>tasks_*</code> <code>duet_*</code> <code>reminders_*</code> <code>calendar_*</code></summary>
+<summary><b>To-dos and calendar</b> · <code>tasks_*</code> <code>duet_*</code> <code>reminders_*</code> <code>calendar_*</code></summary>
 
 - **Things 3:** Today, Inbox, Upcoming, Anytime and search; add, edit (title, notes, when, deadline, project, area, tags) and complete; create projects headlessly, including while locked.
 - **Duet:** read mirrored projects and open to-dos. The iPhone app picks up queued additions and completions on sync. Building projects can use their app’s accent and icon.
@@ -224,14 +225,14 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Listen</b> · <code>music_*</code></summary>
+<summary><b>Music</b> · <code>music_*</code></summary>
 
 - **Apple Music:** library reports and track search, playlist edits and merges (including songs saved only to a playlist), live-updating smart playlists, ratings, artwork and playback. Deleting tracks from the library or deleting a playlist requires a one-time approval.
 - **Owner setup:** deploy the signed helper, then run `scripts/owner-enable-music.sh` locally to grant Music Automation access.
 </details>
 
 <details>
-<summary><b>Remember things</b> · <code>notes_*</code> <code>recipes_*</code> <code>books_*</code> <code>context_*</code></summary>
+<summary><b>Notes, recipes and books</b> · <code>notes_*</code> <code>recipes_*</code> <code>books_*</code> <code>context_*</code></summary>
 
 - **Apple Notes:** read-only plaintext search and reads with separate permissions; locked and Recently Deleted notes stay excluded.
 - **Notes vault:** read-only search over an Obsidian-style vault, even one in iCloud Drive. Folders you exclude (a journal, say) stay invisible.
@@ -241,7 +242,7 @@ Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deployi
 </details>
 
 <details>
-<summary><b>Keep an eye on the agents</b> · <code>audit_*</code> <code>alerts_*</code> <code>jobs_*</code> <code>switchboard_*</code></summary>
+<summary><b>What the agents did</b> · <code>audit_*</code> <code>alerts_*</code> <code>jobs_*</code> <code>switchboard_*</code></summary>
 
 - **A hash-chained log** of every call. `audit_trace` walks back from any action to the call, approval or routine that caused it; `audit_digest` sums up a night.
 - **"Tell me when":** one-off watches that ping you once when a download lands or gets stuck.
@@ -280,13 +281,10 @@ PYTHONPATH=src .venv/bin/sb manifest --markdown > docs/CAPABILITIES.md
 Tests use fake backends and temporary files, never live services. [AGENTS.md](AGENTS.md) has the rules for adding a tool and the [roadmap](docs/ROADMAP.md) has what's next. Nothing personal belongs in this repo: deployment values live in private config.
 </details>
 
-## Why it exists
-
-It started as one person's home setup: a Mac mini and a Raspberry Pi shared by Claude Code, Codex, Antigravity, ChatGPT and an ESP32 gadget, each taught the house separately and slightly wrong. Agents come and go every few months. The house, its rules and its names shouldn't have to be relearned each time.
-
 ## Related projects
 
-- **[HomeRelay](https://github.com/shhish/HomeRelay)**: the Apple Home bridge behind the `home_*` tools.
-- **[Orb](https://github.com/shhish/orb)**: a round desk display that shows agent questions as cards you can tap.
+- **[HomeRelay](https://github.com/shhish/HomeRelay)**: how it gets to Apple Home.
+- **[roborock-bridge](https://github.com/shhish/roborock-bridge)**: how it gets to the vacuum.
+- **[Orb](https://github.com/shhish/orb)**: the round screen on my desk. The agents can ask me things on it.
 
 MIT licensed, see [LICENSE](LICENSE).

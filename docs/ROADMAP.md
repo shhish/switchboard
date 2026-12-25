@@ -17,8 +17,15 @@ Measured over 14 days of agent transcripts and the audit log.
 - [x] `sb wait land|ci|job|ask` blocks until the end with a truthful exit code, and
   `jobs_get` takes `wait_s`. MCP `git_ci_wait` answers within the client's cutoff.
 - [x] `GET /v1/changes` lets local dashboards wait for a change instead of polling.
-  Topics so far: `home_variables` and `duet`.
-- [ ] Add change-feed topics for services, the board and media downloads.
+  Topics: `home_variables`, `duet`, `services`, `vacuum` and `board`.
+- [x] `git_pr_update` edits a PR's title or body. CI waits and release tags accept a
+  branch, a tag or a shortened SHA.
+- [x] Phone pushes leave the alert outbox before email. Finished audit days are gzipped.
+- [ ] A change-feed topic for media, once media-api can report changes.
+- [x] An outage that alerts can open one Slate card (`monitor.alert_cards`): reminders and
+  recovery land on the same card, which closes itself unless an agent claimed it.
+- [x] `storage_breakdown` finds the biggest folders and files as a cancellable job, skipping
+  protected folders. Connecting clients see firing alerts and only the guidance for their tools.
 
 ## Home interruptions (2026-12-22)
 

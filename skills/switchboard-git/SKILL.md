@@ -48,6 +48,8 @@ PR workflow:
    else the whole run), then inspect CI again. Acceptance is not success. If the
    result says `stale: true`, the re-run replays an older commit than the branch
    head: push or wait for a fresh run instead of trusting it.
+   A title that breaks the repo's convention is fixed with
+   `git_pr_update {repo, number, title?, body?}`; CI then runs again by itself.
 4. Use `git_pr_comment {repo, number, body}` for an explicitly authorized review
    comment. Do not send comments merely because you read a PR.
 5. To land a PR without babysitting it, prefer

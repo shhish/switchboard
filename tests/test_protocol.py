@@ -12,7 +12,6 @@ from switchboard.client_timeout import request_timeout_s
 from switchboard.domains import build_registry
 from switchboard.protocol import (
     CAPABILITIES_KEY,
-    INSTRUCTIONS,
     MODERN_VERSION,
     VERSION_KEY,
     request_headers,
@@ -55,8 +54,10 @@ async def test_modern_stateless_discover_list_and_call(server, config):
         "extensions": {"io.modelcontextprotocol/skills": {}},
     }
     assert len(result["instructions"]) <= 3500
-    assert result["instructions"].startswith(INSTRUCTIONS)
-    assert result["instructions"] == server_instructions(t["name"] for t in core.tools("dot"))
+    assert result["instructions"].startswith(
+        server_instructions(t["name"] for t in core.tools("dot"))
+    )
+    assert result["instructions"].endswith("Right now: no alerts firing.")
     assert result["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "switchboard"
     _, catalog = await post(server, config, message("tools/list"))
     tools = catalog["result"]["tools"]

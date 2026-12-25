@@ -108,8 +108,13 @@ def format_board(data, now=None, budget=BUDGET):
         if not cards:
             continue
         if name == "Up next":
-            # Oldest first, so work nobody has touched is seen rather than buried.
-            cards.sort(key=lambda c: str(c.get("updated") or ""))
+            # Outages first, then oldest first, so untouched work is seen rather than buried.
+            cards.sort(
+                key=lambda c: (
+                    not str(c.get("title")).startswith("Alert: "),
+                    str(c.get("updated") or ""),
+                )
+            )
         lines.append(name)
         shown = 0
         for card in cards:
