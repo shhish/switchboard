@@ -773,15 +773,29 @@ def step_body(kind, body, value, path, p, others, problems, counter, depth, loop
             "on": b.get("on") is True,
         }
     if kind == "scene.run":
-        spec = closed(body, p, problems, ("scene", "toggle"), ("scene",))
+        spec = closed(body, p, problems, ("scene", "rooms", "only_on", "toggle"), ("scene",))
         toggle = spec.get("toggle", False)
         if type(toggle) is not bool:
             problems.append(f"{p}.toggle: expected true or false")
-        return {
+        out = {
             "kind": kind,
             "scene": house_name(spec.get("scene"), f"{p}.scene", problems),
             "toggle": toggle is True,
         }
+        if "rooms" in spec:
+            rooms = spec["rooms"]
+            if not isinstance(rooms, list) or not rooms:
+                problems.append(f"{p}.rooms: expected a non-empty list of room names")
+            else:
+                out["rooms"] = [
+                    text(room, f"{p}.rooms[{i}]", problems) for i, room in enumerate(rooms)
+                ]
+        only_on = spec.get("only_on", False)
+        if type(only_on) is not bool:
+            problems.append(f"{p}.only_on: expected true or false")
+        if only_on is True:
+            out["only_on"] = True
+        return out
     if kind == "home.scene":
         scene = (
             body

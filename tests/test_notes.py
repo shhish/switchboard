@@ -157,8 +157,7 @@ async def test_notes_timeout_and_permission_errors_do_not_leak_or_retry(core, no
         assert result["error"]["code"] == "notes_" + code
         assert "PRIVATE" not in json.dumps(result)
     assert len(calls) == 2
-    assert core.registry.capabilities["notes_search"].timeout_s == 20
-    assert core.backends.notes.timeout == 20
+    assert core.registry.capabilities["notes_search"].timeout_s > core.backends.notes.timeout > 20
     with pytest.raises(CapabilityError):
         await Notes(core.config).call("notes.write")
 

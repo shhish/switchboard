@@ -12,7 +12,7 @@ from aiohttp import web
 from switchboard import gitea, hostcmd
 from switchboard.config import Config, validate_git
 from switchboard.errors import CapabilityError
-from switchboard.git import Git
+from switchboard.git import MAX_PR_PAGE, Git
 
 from .conftest import change_policy, running_app
 
@@ -784,7 +784,11 @@ async def test_local_root_escape_refused(git_api, local_repo, tmp_path, escape):
         (repo / ".git").rename(outside / "gitdir")
         (repo / ".git").symlink_to(outside / "gitdir", target_is_directory=True)
     result = await call(git_api, "local_status")
-    assert result["error"]["code"] == "resource_denied"
+    if escape == "worktree":
+        assert result["truncated"]
+        assert {row["path"] for row in result["checkouts"]} == {"project", "project.wt/feature"}
+    else:
+        assert result["error"]["code"] == "resource_denied"
     assert str(outside) not in json.dumps(result)
 
 
@@ -1239,6 +1243,36 @@ async def land(api, pressure=None, monkeypatch=None, **args):
     return job["result"]
 
 
+@pytest.mark.parametrize("allowed", [True, False])
+async def test_land_resumes_after_a_restart_only_while_authorized(git_api, monkeypatch, allowed):
+    from switchboard.domains.git import resume_landings
+
+    core, state, _ = git_api
+    state["runs"] = []
+    state["combined"] = {
+        "state": "success",
+        "total_count": 1,
+        "statuses": [{"context": "tests", "status": "success", "description": "green"}],
+    }
+
+    async def sleep(seconds):
+        pass
+
+    core.git_sleep = sleep
+    job_id = core.jobs.create("git_pr_land", "codex")["job_id"]
+    args = {"repo": "project", "number": 1}
+    core.jobs.update(job_id, "running", result={"resume": args})
+    core.jobs.interrupted = [(job_id, "git_pr_land", "codex", args)]
+    monkeypatch.setattr(core.policy, "allowed", lambda *_: allowed)
+    resume_landings(core)
+    await asyncio.gather(*list(core.jobs.tasks.values()))
+    job = core.jobs.get(job_id, "codex")
+    if allowed:
+        assert job["status"] == "succeeded" and job["result"]["status"] == "merged"
+    else:
+        assert job["status"] == "failed" and not state.get("updates")
+
+
 async def test_land_rebases_waits_and_merges(git_api):
     _, state, _ = git_api
     state["runs"] = []
@@ -1340,6 +1374,147 @@ async def test_land_rebases_if_gitea_refuses_merge(git_api, monkeypatch):
     assert steps[first_merge : first_merge + 3] == ["merge", "merge_refused", "rebase"]
 
 
+async def test_land_skips_rebase_when_head_contains_base(git_api):
+    _, state, _ = git_api
+    state["branch_sha"] = B
+    state["pr"]["base"]["sha"] = C
+    state["overrides"][f"/repos/example/project/compare/{A}...{B}"] = {"total_commits": 0}
+    result = await land(git_api)
+    assert result["status"] == "merged", result
+    assert result["steps"][0]["step"] == "rebase_up_to_date"
+    assert state.get("updates", 0) == 0
+
+
+@pytest.mark.parametrize("change", [{"draft": True}, {"state": "closed"}])
+@pytest.mark.parametrize("after_refusal", [False, True])
+async def test_p1_7_never_updates_closed_or_draft_pull_requests(
+    git_api,
+    monkeypatch,
+    change,
+    after_refusal,
+):
+    core, state, _ = git_api
+    state["overrides"][f"/repos/example/project/compare/{A}...{A}"] = {"total_commits": 0}
+    if after_refusal:
+        backend = core.backends.gitea
+        request = backend.request
+
+        async def refuse(path, **kwargs):
+            if path.endswith("/merge"):
+                state["pr"].update(change)
+                raise gitea.GiteaHTTPError(409)
+            return await request(path, **kwargs)
+
+        monkeypatch.setattr(backend, "request", refuse)
+    else:
+        state["pr"].update(change)
+        result = await call(git_api, "pr_land", repo="project", number=1)
+        assert result["error"]["code"] == "git_merge_denied"
+        assert not writes(git_api)
+        return
+    result = await land(git_api)
+    assert result["status"] == "blocked"
+    assert result["reason"] in {"PR is closed", "PR is a draft"}
+    assert not writes(git_api)
+
+
+async def test_p1_7_merge_refusal_forces_update_despite_up_to_date_compare(git_api, monkeypatch):
+    core, state, calls = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    compare = f"/repos/example/project/compare/{A}...{A}"
+    state["overrides"][compare] = {"total_commits": 0}
+
+    async def refuse_until_updated(path, **kwargs):
+        if path.endswith("/merge") and not state.get("updates"):
+            raise gitea.GiteaHTTPError(405)
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", refuse_until_updated)
+    result = await land(git_api)
+    assert result["status"] == "merged"
+    assert state["updates"] == 1
+    assert sum(c["path"] == compare for c in calls) == 1
+
+
+async def test_p2_3_next_page_stays_within_input_schema(git_api, monkeypatch):
+    core, _, _ = git_api
+
+    async def full_page(path, params):
+        assert params["page"] == MAX_PR_PAGE
+        return [pull()]
+
+    monkeypatch.setattr(core.backends.gitea, "page", full_page)
+    result = await call(
+        git_api,
+        "prs",
+        repo="project",
+        page=MAX_PR_PAGE,
+        limit=1,
+        include_ci=False,
+    )
+    assert result["truncated"] and len(result["prs"]) == 1
+    assert "next_page" not in result
+
+
+@pytest.mark.parametrize("status", [500, 503])
+async def test_land_retries_transient_merge_after_readback(git_api, monkeypatch, status):
+    core, _, calls = git_api
+    backend = core.backends.gitea
+    request = backend.request
+    failed = False
+
+    async def fail_once(path, **kwargs):
+        nonlocal failed
+        if path.endswith("/merge") and not failed:
+            failed = True
+            calls.append({"method": "POST", "path": path})
+            from switchboard.gitea import GiteaHTTPError
+
+            raise GiteaHTTPError(status)
+        return await request(path, **kwargs)
+
+    monkeypatch.setattr(backend, "request", fail_once)
+    result = await land(git_api)
+    assert result["status"] == "merged", result
+    assert any(
+        s["step"] == "backend_retry" and s["detail"] == f"merge: gitea: HTTP {status}"
+        for s in result["steps"]
+    )
+    first, second = [i for i, c in enumerate(calls) if c["path"].endswith("/merge")]
+    assert any(c["path"].endswith("/pulls/1") for c in calls[first + 1 : second])
+
+
+async def test_repo_pr_pages_and_summary_skip_ci_and_detail_fanout(git_api):
+    _, state, calls = git_api
+    state["prs"] = [
+        {
+            **pull(number),
+            "state": "closed",
+            "merged": True,
+            "body": "Closes #42\nFixes media#12\nResolves other/project#3",
+        }
+        for number in (3, 2, 1)
+    ]
+    args = {"repo": "project", "state": "closed", "limit": 2, "include_ci": False}
+    first = await call(git_api, "prs", **args)
+    second = await call(git_api, "prs", **args, page=first["next_page"])
+    assert [p["number"] for p in first["prs"]] == [3, 2]
+    assert [p["number"] for p in second["prs"]] == [1]
+    assert second["prs"][0]["closing_refs"] == [
+        "example/project#42",
+        "example/media#12",
+        "other/project#3",
+    ]
+    assert "next_page" not in second and not second["truncated"]
+    assert all(c["path"].endswith("/pulls") for c in calls)
+    calls.clear()
+    detail = await call(git_api, "pr", repo="project", number=1, summary=True)
+    assert detail["pr"]["body"] == "Review this" and "ci" not in detail["pr"]
+    assert [c["path"] for c in calls] == ["/repos/example/project/pulls/1"]
+    assert (await call(git_api, "prs", page=2))["error"]["code"] == "invalid_arguments"
+
+
 @pytest.mark.parametrize(("call_name", "offset"), [("pr_read", 0), ("ci_read", 5)])
 async def test_land_times_out_when_gitea_stays_down(git_api, monkeypatch, call_name, offset):
     core, _, _ = git_api
@@ -1429,10 +1604,13 @@ async def test_land_no_checks_never_bypasses_existing_checks(git_api, state):
     assert not any(c["path"].endswith("/merge") for c in writes(git_api))
 
 
-async def test_land_reruns_a_failure_once_after_pressure_drops(git_api, monkeypatch):
+@pytest.mark.parametrize("jobs_status", [None, 503])
+async def test_land_reruns_a_failure_once_after_pressure_drops(git_api, monkeypatch, jobs_status):
     _, state, _ = git_api
     state["combined"] = {"state": "success", "total_count": 0, "statuses": None}
     state["runs"] = [run(conclusion="failure")]
+    if jobs_status:
+        state["overrides"]["/repos/example/project/actions/runs/10/jobs"] = jobs_status
 
     def fixed():
         state["runs"] = [run(conclusion="success")]
@@ -1457,6 +1635,52 @@ async def test_land_stops_when_retries_are_spent(git_api):
     result = await land(git_api, flake_retries=0)
     assert result["status"] == "ci_failed" and result["failed_runs"] == [10]
     assert not any(c["path"].endswith("/merge") for c in writes(git_api))
+
+
+@pytest.mark.parametrize("failed_step", ["PR title convention", "Run tests"])
+async def test_land_reports_failed_ci_and_only_skips_title_rerun(git_api, failed_step):
+    _, state, calls = git_api
+    state["combined"] = {
+        "state": "failure",
+        "total_count": 2,
+        "statuses": [
+            {"context": "Validate / validate", "status": "failure"},
+            {"context": "Docs", "status": "success"},
+        ],
+    }
+    state["runs"] = [
+        {
+            **run(conclusion="failure"),
+            "event": "pull_request",
+            "path": ".gitea/workflows/validate.yml@refs/pull/1/head",
+        }
+    ]
+    state["jobs"] = [
+        {
+            "id": 7,
+            "name": "validate",
+            "conclusion": "failure",
+            "steps": [
+                {"name": "Checkout", "conclusion": "success"},
+                {"name": failed_step, "conclusion": "failure"},
+                {"name": "Post checkout", "conclusion": "success"},
+            ],
+        }
+    ]
+
+    result = await land(git_api)
+    assert result["status"] == "ci_failed" and result["failed_runs"] == [10]
+    assert result["failed_checks"] == ["Validate / validate"]
+    assert result["failed_jobs"] == [
+        {"run_id": 10, "job_id": 7, "name": "validate", "failed_steps": [failed_step]}
+    ]
+    reruns = [c for c in writes(git_api) if c["path"].endswith("/rerun-failed-jobs")]
+    if failed_step == "PR title convention":
+        assert "type(scope): summary" in result["reason"]
+        assert not reruns
+    else:
+        assert len(reruns) == 1
+    assert not any(c["path"].endswith(("/merge", "/logs")) for c in calls)
 
 
 async def test_land_gives_up_on_an_unmergeable_pr(git_api):
@@ -1492,3 +1716,24 @@ async def test_ci_runs_filters_by_event(git_api):
     result = await call(git_api, "ci_runs", repo="project", event="schedule")
     assert [r["id"] for r in result["runs"]] == [11]
     assert any(c["query"].get("event") == "schedule" for c in calls)
+
+
+@pytest.mark.parametrize(
+    "style,asked,expected",
+    [
+        ("fast-forward-only", None, "fast-forward-only"),
+        ("fast-forward-only", "rebase", "rebase"),
+        ("manually-merged", None, "merge"),
+        (None, None, "merge"),
+    ],
+)
+async def test_landing_uses_the_repository_merge_style(git_api, style, asked, expected):
+    state = git_api[1]
+    state["pr"]["base"]["repo"] = {
+        **(state["pr"]["base"].get("repo") or {}),
+        "default_merge_style": style,
+    }
+    result = await land(git_api, **({} if asked is None else {"method": asked}))
+    assert result["status"] == "merged"
+    merge = [c for c in writes(git_api) if c["path"].endswith("/merge")]
+    assert merge[0]["payload"]["Do"] == expected

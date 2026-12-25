@@ -23,7 +23,7 @@ from .names import canonical_name
 from .owner_context import OwnerContext
 from .policy import Policy
 from .probes import HealthProbes
-from .schema import validate
+from .schema import drop_undeclared, validate
 from .services import Services
 from .storage import Storage
 from .upstreams.orb import EVENT_METHODS, EVENT_NAMES, READ_TOOLS, TOOLS, WRITE_TOOLS, OrbUpstream
@@ -35,6 +35,7 @@ log = logging.getLogger(__name__)
 class Core:
     def __init__(self, config, registry=None, notifier=None):
         from .board import Board
+        from .changes import Changes
         from .domains import build_registry
 
         self.config = config
@@ -46,10 +47,15 @@ class Core:
         # Changes whenever a deploy changes any tool's name, schema or description, so
         # the stdio bridge can tell clients to re-fetch (notifications/tools/list_changed).
         self.catalog_version = hashlib.sha256(
-            json.dumps(self.registry.manifest(), sort_keys=True).encode()
+            json.dumps(
+                [cap.tool() for _, cap in sorted(self.registry.capabilities.items())],
+                sort_keys=True,
+            ).encode()
         ).hexdigest()[:16]
         self.policy = Policy(config.config_dir / "policy.yaml")
         self.storage = Storage(config.state_dir)
+        self.changes = Changes(self)
+        self.undeclared = set()
         self.audit = Audit(self.storage, config.log_dir, self.catalog_version)
         from .oauth import OAuth
 
@@ -87,8 +93,10 @@ class Core:
         self.watch_state_lock = asyncio.Lock()
         self.notifier = notifier
         from .routines.engine import RoutineEngine
+        from .vacuum_watch import VacuumWatch
 
         self.routines = RoutineEngine(self)
+        self.vacuum_watch = VacuumWatch(self)
         if notifier is None and config.backends["orb"].get("enabled", False):
             self.notifier = OrbApprovalNotifier(self.backends)
 
@@ -100,9 +108,19 @@ class Core:
         await self.alerts.start()
         await self.monitor.start()
         try:
+            await self.vacuum_watch.start()
+        except Exception:
+            pass  # An optional robot vacuum must never keep Switchboard from serving.
+        try:
             await self.routines.start()
         except Exception:
             pass  # Routines wait for HomeRelay; doctor and routines_list report it.
+        try:
+            from .domains.git import resume_landings
+
+            resume_landings(self)
+        except Exception:
+            log.warning("Could not resume interrupted PR landings")
         self.maintenance = asyncio.create_task(self.maintain())
 
     async def maintain(self):
@@ -138,6 +156,11 @@ class Core:
                         await self.board.prune_capability_asks()
                 except Exception:
                     log.warning("Could not retire stale capability approval asks")
+                try:
+                    async with asyncio.timeout(30):
+                        await self.board.prune_root_asks()
+                except Exception:
+                    log.warning("Could not retire expired root asks")
             await asyncio.sleep(600)
 
     async def close(self):
@@ -145,6 +168,7 @@ class Core:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
         await self.root_actions.close()
+        await self.vacuum_watch.close()
         await self.routines.close()
         await self.monitor.close()
         await self.alerts.close()
@@ -321,14 +345,22 @@ class Core:
             except (TypeError, ValueError):
                 raise CapabilityError("handler_invalid", "Handler returned invalid JSON") from None
             notes_count = self.memory.attach_notes(client, cap, args, result)
-            result = result_envelope(result, source=self.result_source(cap, result), arguments=args)
+            result = result_envelope(
+                result,
+                source=self.result_source(cap, result),
+                arguments=args,
+                verbatim_fields=cap.result_verbatim_fields,
+            )
             # Validate the declared output, including future handlers, without leaking values.
+            self.report_undeclared(cap.name, drop_undeclared(result, cap.output_schema))
             try:
                 validate(result, cap.output_schema, "result")
-            except CapabilityError:
+            except CapabilityError as exc:
                 raise CapabilityError(
-                    "handler_invalid", "Handler output violates its schema"
+                    "handler_invalid", f"Handler output violates its schema. {exc}"
                 ) from None
+            if cap.tier != "read":
+                self.changes.wrote(cap.name)
             if notes_count:
                 try:
                     from .memory_maintenance import usage
@@ -372,11 +404,15 @@ class Core:
                 result=result,
             )
 
+    def report_undeclared(self, name, paths):
+        """Log each undeclared output field once; the caller already has the rest."""
+        for path in paths:
+            if (name, path) not in self.undeclared:
+                self.undeclared.add((name, path))
+                log.warning("%s returned an undeclared field: %s", name, path)
+
     @staticmethod
     def result_source(cap, result):
-        if cap.service == "eventkit+frame":
-            native = result.get("event_ids_available", result.get("due_dates_available"))
-            return "eventkit" if native else "frameserver"
         return {
             "home": "homerelay",
             "overseerr": "seerr",
@@ -394,6 +430,7 @@ class Core:
             "recipes": "recipes",
             "eventkit": "eventkit",
             "console": "ps5",
+            "vacuum": "roborock",
             "gitea": "gitea",
             "local_git": "local_git",
         }.get(cap.service, "switchboard")

@@ -1,7 +1,10 @@
 """Agents report problems and ideas here; coding agents read and close them."""
 
+import math
+import re
 import secrets
 import time
+from datetime import UTC, datetime
 
 from ..errors import CapabilityError
 from ..names import canonical_name
@@ -9,7 +12,13 @@ from ..schema import obj, string
 from .common import array, output
 
 KINDS = ["bug", "improvement", "missing_capability", "ops"]
-MAX_OPEN_PER_CLIENT = 50
+MAX_NEW_PER_CLIENT = 25
+ISSUE_WINDOW_S = 24 * 60 * 60
+ISSUE_ID = string(32)
+STATUS = ["open", "closed", "all"]
+ORDERS = ["newest", "oldest"]
+CURSOR = string(64)
+CANONICAL_CAPABILITY = "REPLACE(IFNULL(capability,''),'.','_')"
 
 ISSUE = obj(
     {
@@ -51,14 +60,26 @@ def row(record):
     }
 
 
+def cursor_key(cursor):
+    timestamp, _, issue_id = cursor.partition(":")
+    try:
+        created_at = float(timestamp)
+    except ValueError:
+        created_at = math.nan
+    if not math.isfinite(created_at) or not re.fullmatch(r"iss_[0-9a-f]{12}", issue_id):
+        raise CapabilityError("invalid_arguments", "after must be a next cursor from an issue page")
+    return created_at, issue_id
+
+
 def register(registry):
     @registry.declare(
         "switchboard_report_issue",
         "Report a Switchboard issue",
         "Switchboard issue reporting: bugs and missing capabilities. Use when a Switchboard "
         "tool fails, is confusing or lacks a capability. Requires a short issue title and "
-        "details without secrets. Returns a recorded issue ID; repeated reports may "
-        "deduplicate.",
+        "details without secrets. Returns an issue ID; open reports deduplicate by title and "
+        f"capability. Each client can create {MAX_NEW_PER_CLIENT} new issues per rolling 24 hours; "
+        "the rate-limit error gives the reset time.",
         obj(
             {
                 "kind": {"type": "string", "enum": KINDS},
@@ -77,23 +98,31 @@ def register(registry):
         memory_optout="No specific backend entity; aggregate or control-plane operation",
     )
     async def report(core, client, args):
-        args = {**args, "capability": canonical_name(args.get("capability"))}
         db = core.storage.db
-        existing = db.execute(
-            "SELECT id FROM issues WHERE status='open' AND title=? "
-            "AND REPLACE(IFNULL(capability,''),'.','_')=?",
-            (args["title"], args.get("capability") or ""),
-        ).fetchone()
-        if existing:
-            return {"status": "ok", "issue_id": existing["id"], "duplicate": True}
-        (count,) = db.execute(
-            "SELECT COUNT(*) FROM issues WHERE status='open' AND client=?", (client,)
-        ).fetchone()
-        if count >= MAX_OPEN_PER_CLIENT:
-            raise CapabilityError("issue_limit", "Too many open issues from this client")
-        now = time.time()
-        issue_id = "iss_" + secrets.token_hex(6)
+        capability = canonical_name(args.get("capability"))
         with db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT id FROM issues WHERE status='open' AND title=? "
+                f"AND {CANONICAL_CAPABILITY}=?",
+                (args["title"], capability or ""),
+            ).fetchone()
+            if existing:
+                return {"status": "ok", "issue_id": existing["id"], "duplicate": True}
+            now = time.time()
+            oldest = db.execute(
+                "SELECT created_at FROM issues WHERE client=? AND created_at>? "
+                "ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+                (client, now - ISSUE_WINDOW_S, MAX_NEW_PER_CLIENT - 1),
+            ).fetchone()
+            if oldest:
+                reset = datetime.fromtimestamp(oldest["created_at"] + ISSUE_WINDOW_S, UTC)
+                raise CapabilityError(
+                    "issue_limit",
+                    f"Limit of {MAX_NEW_PER_CLIENT} new issues per client per rolling 24 hours. "
+                    f"Resubmit this report at or after {reset.isoformat()}.",
+                )
+            issue_id = "iss_" + secrets.token_hex(6)
             db.execute(
                 """INSERT INTO issues
                 (id,client,kind,title,details,capability,status,created_at,updated_at)
@@ -104,7 +133,7 @@ def register(registry):
                     args["kind"],
                     args["title"],
                     args["details"],
-                    args.get("capability"),
+                    capability,
                     now,
                     now,
                 ),
@@ -115,32 +144,65 @@ def register(registry):
         "switchboard_list_issues",
         "List Switchboard issues",
         "Switchboard reported issues and resolutions. Use when starting Switchboard maintenance "
-        "or reviewing bugs. Requires feedback read access. Returns bounded reported issues and "
-        "resolutions.",
+        "or reviewing bugs. Requires feedback read access. Returns up to 100 issues and total "
+        "matching status, client, capability and kind. Defaults to newest open issues. Set "
+        "order=oldest for triage and pass next as after with the same filters and order.",
         obj(
             {
-                "status": {"type": "string", "enum": ["open", "closed", "all"]},
+                "status": {"type": "string", "enum": STATUS},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                "order": {"type": "string", "enum": ORDERS},
+                "after": CURSOR,
+                "client": string(64),
+                "capability": string(64),
+                "kind": {"type": "string", "enum": KINDS},
             }
         ),
         scope="feedback:read",
-        output_schema=output(issues=array(ISSUE)),
+        output_schema=obj(
+            {
+                "issues": {**array(ISSUE), "maxItems": 100},
+                "total": {"type": "integer", "minimum": 0},
+                "next": {**CURSOR, "type": ["string", "null"]},
+            },
+            ("issues", "total", "next"),
+        ),
         memory=None,
         memory_optout="No specific backend entity; aggregate or control-plane operation",
     )
     async def list_issues(core, client, args):
         status = args.get("status", "open")
         limit = args.get("limit", 50)
-        where, params = ("", ()) if status == "all" else ("WHERE status=?", (status,))
-        rows = core.storage.db.execute(
-            f"SELECT * FROM issues {where} ORDER BY created_at DESC LIMIT ?",
+        filters = {"client": args.get("client"), "kind": args.get("kind")}
+        if status != "all":
+            filters["status"] = status
+        if "capability" in args:
+            filters[CANONICAL_CAPABILITY] = canonical_name(args["capability"])
+        predicates = [f"{field}=?" for field, value in filters.items() if value is not None]
+        params = [value for value in filters.values() if value is not None]
+        where = " AND ".join(["1", *predicates])
+        db = core.storage.db
+        oldest = args.get("order") == "oldest"
+        direction, comparison = ("ASC", ">") if oldest else ("DESC", "<")
+        after = cursor_key(args["after"]) if "after" in args else None
+        (total,) = db.execute(f"SELECT COUNT(*) FROM issues WHERE {where}", params).fetchone()
+        if after is not None:
+            where += f" AND (created_at, id) {comparison} (?, ?)"
+            params.extend(after)
+        rows = db.execute(
+            f"SELECT * FROM issues WHERE {where} ORDER BY created_at {direction}, id {direction} "
+            "LIMIT ?",
             (*params, limit + 1),
         ).fetchall()
+        truncated = len(rows) > limit
+        last = rows[limit - 1] if truncated else None
         return {
             "status": "ok",
             "issues": [row(r) for r in rows[:limit]],
             "limit": limit,
-            "truncated": len(rows) > limit,
+            "total": total,
+            "next": f"{last['created_at']}:{last['id']}" if last else None,
+            "truncated": truncated,
         }
 
     @registry.declare(
@@ -148,7 +210,7 @@ def register(registry):
         "Close a Switchboard issue",
         "Switchboard issue resolution. Use when recording a fixed or declined Switchboard "
         "issue. Requires an open issue ID and resolution. Returns the closed issue ID.",
-        obj({"issue_id": string(32), "resolution": string(500)}, ("issue_id", "resolution")),
+        obj({"issue_id": ISSUE_ID, "resolution": string(500)}, ("issue_id", "resolution")),
         scope="feedback:manage",
         tier="write",
         output_schema=output(issue_id={"type": "string"}),

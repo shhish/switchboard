@@ -37,13 +37,18 @@ async def test_approval_required_exact_args_expiry_single_use(core, fake_approva
     assert executed["status"] == "executed"
     again = await core.call("dot", "test.perform", {"value": "same", "approval_id": approval_id})
     assert again["error"]["code"] == "approval_invalid"
+    assert again["error"]["retryable"] is False
+    assert "without approval_id. It will return approval_required" in again["error"]["message"]
     new = await core.call("dot", "test.perform", {"value": "same"})
+    assert new["status"] == "approval_required" and new["approval_id"] != approval_id
     core.approvals.now = lambda: 999999999999
     assert core.resolve("owner", new["approval_id"], True)["error"]["code"] == "approval_expired"
     expired = await core.call(
         "dot", "test.perform", {"value": "same", "approval_id": new["approval_id"]}
     )
     assert expired["error"]["code"] == "approval_expired"
+    assert expired["error"]["retryable"] is False
+    assert "without approval_id. It will return approval_required" in expired["error"]["message"]
 
 
 async def test_trusted_confirmation_cross_client_and_denial(core, config, fake_approval):

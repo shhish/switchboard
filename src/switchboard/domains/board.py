@@ -1,6 +1,7 @@
 """The shared Slate board: discovery, cards and allowlisted writes."""
 
 from ..approvals import APPROVAL_ID_PATTERN
+from ..protocol import MCP_WAIT_SLICE_S
 from ..schema import obj, string
 from .common import array
 
@@ -73,7 +74,16 @@ ASK_DETAIL = {
 NULL_TEXT = {"type": ["string", "null"], "maxLength": 200}
 ASK_ID = {**string(20), "pattern": r"^ask_[0-9a-f]{16}$"}
 LOCAL_ID = {**string(32), "pattern": r"^[a-z0-9][a-z0-9_-]{0,31}$"}
-KIND = {"type": "string", "enum": ["confirm", "choice", "text", "form", "plan", "secret"]}
+ASK_KIND_FIELDS = {
+    "confirm": ("yes_label", "no_label", "recommended", "destructive", "action"),
+    "choice": ("options", "multiple", "allow_other", "recommended"),
+    "text": (),
+    "form": ("fields",),
+    "plan": ("steps", "destructive"),
+    "secret": ("destination",),
+}
+ASK_KIND_ONLY_FIELDS = frozenset(field for fields in ASK_KIND_FIELDS.values() for field in fields)
+KIND = {"type": "string", "enum": list(ASK_KIND_FIELDS)}
 ACTION_TYPE = {
     "type": "string",
     "enum": [
@@ -107,6 +117,8 @@ ROOT_STEPS = {
     "maxItems": 5,
 }
 ROOT_ARGS = {"type": "object"}
+# Used when the asker's reason is too long for a prompt; the reason is then the detail.
+ROOT_PROMPT = "Approve this root request?"
 ROOT_KEY = obj(
     {"name": {**string(40), "pattern": r"^[A-Za-z0-9 ._-]+$"}, "x963": string(88)}, ("name", "x963")
 )
@@ -182,14 +194,21 @@ STEP = obj(
     {"id": LOCAL_ID, "label": string(120), "detail": string(200), "optional": B},
     ("id", "label"),
 )
+EVIDENCE_VALUE = {
+    **string(100),
+    "type": ["string", "null"],
+    "description": "Optional evidence value, up to 100 characters. Null means absent.",
+    "x-maxLengthHint": "put supporting detail in the card body",
+}
 EVIDENCE = obj(
     {
-        "label": string(100),
-        "value": string(40),
+        "label": {**string(100), "description": "Evidence label, up to 100 characters."},
+        "value": EVIDENCE_VALUE,
         "state": {"type": "string", "enum": ["done", "failed", "pending"]},
     },
     ("label",),
 )
+WAIT_ARGS = {"ask_id": ASK_ID, "timeout_s": {"type": "integer", "minimum": 0, "maximum": 280}}
 FIELD_OPTION = obj({"id": LOCAL_ID, "label": string(80)}, ("id", "label"))
 FIELD = obj(
     {
@@ -303,7 +322,7 @@ ASK_PROPERTIES = {
     "evidence": {
         **array(
             obj(
-                {**EVIDENCE["properties"], "value": {"type": ["string", "null"], "maxLength": 40}},
+                EVIDENCE["properties"],
                 EVIDENCE["properties"],
             )
         ),
@@ -327,6 +346,16 @@ ANSWERED_PROPERTIES = {
     "answered": string(80),
     "answered_by": S,
 }
+COUNT = {"type": "integer", "minimum": 0}
+SIGNED = {
+    "ask_id": ASK_ID,
+    "card": CARD_REF,
+    "title": string(80),
+    "asked_by": S,
+    "answered": string(80),
+    "result": {"type": "string", "enum": ["applied", "failed", "declined", "pending"]},
+}
+SIGNED = obj(SIGNED, SIGNED)
 
 SUMMARY = {
     "card": CARD_REF,
@@ -362,6 +391,7 @@ def register(registry):
         write=False,
         scope=None,
         timeout_s=180,
+        service="gitea",
     ):
         async def handler(core, client, args):
             return await getattr(core.board, name.removeprefix("board_"))(client, args)
@@ -375,7 +405,7 @@ def register(registry):
             tier="write" if write else "read",
             idempotent=not write,
             timeout_s=timeout_s,
-            service="gitea",
+            service=service,
             max_result_chars=500_000
             if name
             in {"board_list", "board_card", "board_answer", "board_ask_wait", "board_ask_media"}
@@ -414,9 +444,9 @@ def register(registry):
         "Slate board",
         "Slate board: cards grouped in board order. Use when choosing or checking shared work. "
         "Requires board:read. Returns untrusted summaries, steps, links, claims, open asks and "
-        "answers from the last 72 hours. Bounded five-column scan, limit 1–100 (default 60). "
-        "Done is hidden unless requested and capped at 15. Closed issues count as Done. "
-        "Partial views are marked.",
+        "answers from the last 72 hours. Limit 1–250 (default 60) goes to Needs you and "
+        "In progress first. Done is hidden unless requested, at most 15; closed issues count as "
+        "Done. Partial views are marked.",
         {
             "project": {
                 **string(201),
@@ -424,7 +454,7 @@ def register(registry):
             },
             "column": COLUMN,
             "include_done": {**B, "description": "Include Done; defaults false"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 250},
         },
         {
             "board": obj(
@@ -438,7 +468,7 @@ def register(registry):
                             "count": {"type": "integer", "minimum": 0},
                             "cards": {
                                 **array(CARD),
-                                "maxItems": 100,
+                                "maxItems": 250,
                             },
                         },
                         ("title", "count", "cards"),
@@ -512,6 +542,17 @@ def register(registry):
         write=True,
     )
     declare(
+        "board_update",
+        "Rename a Slate card",
+        "Slate card title update. Use when refreshing an existing card's title. Requires "
+        "board:write, an attached card in an allowlisted repository and a single-line title "
+        "of up to 70 characters. Returns the untrusted updated card.",
+        {"card": CARD_REF, "title": CARD_TITLE},
+        SUMMARY,
+        required=("card", "title"),
+        write=True,
+    )
+    declare(
         "board_move",
         "Move Slate card",
         "Slate card movement and claiming. Use when starting, finishing or blocking work. "
@@ -545,7 +586,8 @@ def register(registry):
             "body": {
                 **string(4000),
                 "description": "One-line headline, then optional details after a blank line. "
-                "Keep it within 400 characters.",
+                "Aim for 400 characters. The maximum is 4000.",
+                "x-maxLengthHint": "post the remaining details in a follow-up comment",
             },
             **CARD_PROGRESS_INPUTS,
         },
@@ -556,11 +598,11 @@ def register(registry):
     declare(
         "board_ask",
         "Ask the owner on Slate",
-        "Slate structured questions. Use when the owner must decide or supply values. "
-        "Requires board:write, allowlisted open card, one-sentence prompt ≤120 characters "
-        "and detail ≤400. Returns untrusted ask. 5 open max, 8 evidence lines, 8 option/4 ask "
-        "pictures (PNG/JPEG, 360 KiB, configured roots). Actions may need a second tap. "
-        "Moves to Needs you. Keys only via kind=secret. Non-idempotent.",
+        "Slate structured questions. Use when the owner must decide. Requires board:write, "
+        "allowlisted open card, prompt ≤120 and detail ≤400. Confirm takes labels and action. "
+        "Choice takes options, multiple and allow_other. Both take recommended. Confirm and "
+        "plan take destructive. Form takes fields, plan steps, secret destination. Returns an "
+        "untrusted ask and moves the card to Needs you (5 open max).",
         {
             "card": CARD_REF,
             "kind": KIND,
@@ -570,18 +612,31 @@ def register(registry):
                 "description": "Secret asks only: an owner-allowlisted hand-over destination.",
             },
             "prompt": ASK_PROMPT,
-            "pictures": {**array(PICTURE), "maxItems": 4},
+            "pictures": {
+                **array(PICTURE),
+                "maxItems": 4,
+                "description": "All kinds. PNG/JPEG up to 360 KiB. Errors list allowed roots.",
+            },
             "detail": ASK_DETAIL,
-            "options": {**array(OPTION), "minItems": 2, "maxItems": 8},
-            "multiple": B,
-            "allow_other": B,
-            "recommended": LOCAL_ID,
-            "yes_label": string(40),
-            "no_label": string(40),
-            "destructive": B,
+            "options": {
+                **array(OPTION),
+                "minItems": 2,
+                "maxItems": 8,
+                "description": "Choice only",
+            },
+            "multiple": {**B, "description": "Choice only"},
+            "allow_other": {**B, "description": "Choice only"},
+            "recommended": {**LOCAL_ID, "description": "Confirm or choice option ID"},
+            "yes_label": {**string(40), "description": "Confirm only"},
+            "no_label": {**string(40), "description": "Confirm only"},
+            "destructive": {**B, "description": "Confirm or plan"},
             "fields": {**array(FIELD), "minItems": 1, "maxItems": 8},
             "steps": {**array(STEP), "minItems": 1, "maxItems": 10},
-            "evidence": {**array(EVIDENCE), "maxItems": 8},
+            "evidence": {
+                **array(EVIDENCE),
+                "maxItems": 8,
+                "description": "Up to eight evidence lines with a label and optional value/state.",
+            },
         },
         {**SUMMARY, "ask": ASK},
         required=("card", "kind", "prompt"),
@@ -612,17 +667,48 @@ def register(registry):
         required=("ask_id", "option_id"),
     )
     declare(
+        "board_answers",
+        "Slate answer history",
+        "Slate answer history: owner answers per day and signed root requests. Use when "
+        "charting how often the owner is asked. Requires board:read; days 1–90 (default 30). "
+        "Returns daily counts in the host's time zone (oldest first, zeros included), totals, "
+        "and the 10 newest signed requests with an untrusted title and result. "
+        "Never returns answers.",
+        {"days": {"type": "integer", "minimum": 1, "maximum": 90}},
+        {
+            "days": {
+                **array(
+                    obj(
+                        {"date": string(10), "answers": COUNT, "signed": COUNT},
+                        ("date", "answers", "signed"),
+                    )
+                ),
+                "maxItems": 90,
+            },
+            "total": COUNT,
+            "total_signed": COUNT,
+            "signed": {**array(SIGNED), "maxItems": 10},
+        },
+        timeout_s=15,
+        service="switchboard",
+    )
+    declare(
         "board_ask_wait",
         "Wait for a Slate answer",
         "Slate ask waiting. Use when work can continue after an answer or root job. Requires "
-        "board:read and ask_id; timeout_s 0-280, default 120. Returns sanitized untrusted ask, "
-        "waited_s and timed_out; polls every two seconds, refreshing running root jobs from the "
-        "helper. Answered root asks keep waiting while running. Unknown IDs are not_found; "
-        "withdrawal ends waiting.",
-        {"ask_id": ASK_ID, "timeout_s": {"type": "integer", "minimum": 0, "maximum": 280}},
-        {"ask": ASK, "waited_s": {"type": "number", "minimum": 0}, "timed_out": B},
+        f"board:read and ask_id; timeout_s 0–280, clamped to {MCP_WAIT_SLICE_S}s per call "
+        f"(default {MCP_WAIT_SLICE_S}s). Returns untrusted ask, waited_s and timed_out. "
+        "If timed_out, call board_ask_wait with the returned retry arguments to continue. "
+        "An answered root ask keeps waiting while its job runs.",
+        WAIT_ARGS,
+        {
+            "ask": ASK,
+            "waited_s": {"type": "number", "minimum": 0},
+            "timed_out": B,
+            "retry": {**obj(WAIT_ARGS, WAIT_ARGS), "type": ["object", "null"]},
+        },
         required=("ask_id",),
-        timeout_s=300,
+        timeout_s=MCP_WAIT_SLICE_S + 5,
     )
     declare(
         "board_ask_withdraw",

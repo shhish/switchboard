@@ -1147,3 +1147,76 @@ async def test_enable_revalidates_current_targets_and_author_scopes(house):
     revoked = await core.call("claude", "routines_enable", args)
     assert "needs scope home:control" in revoked["error"]["message"]
     assert core.routines.store.version(hashed=args["hash"])["status"] == "disabled"
+
+
+async def test_home_interruptions_apply_at_queue_time(house, monkeypatch):
+    core, _, clock = house
+    engine = core.routines
+    clock.now = at("2026-12-08", "23:30")
+    engine.notifications.tick()
+    pushes = []
+    monkeypatch.setattr(core.alerts, "queue", lambda key, payload, now=None: pushes.append(payload))
+
+    response = await core.call("claude", "home_interruptions", {})
+    kinds = {entry["kind"]: entry for entry in response["kinds"]}
+    assert {name for name, setting in kinds.items() if setting["locked"]} == {
+        "door_sleep",
+        "temperature",
+    }
+    assert all(entry["lane"] == entry["default"] for entry in kinds.values())
+    for kind in ("door_sleep", "temperature"):
+        refused = await core.call(
+            "claude", "home_interruptions_set", {"kind": kind, "lane": "never"}
+        )
+        assert refused["error"]["code"] == "invalid_arguments"
+    for name, args in (
+        ("home_interruptions", {}),
+        ("home_interruptions_set", {"kind": "temperature", "lane": "digest"}),
+    ):
+        assert (await core.call("cortex", name, args))["error"]["code"] == "scope_denied"
+
+    async def choose(kind, lane):
+        response = await core.call("claude", "home_interruptions_set", {"kind": kind, "lane": lane})
+        assert next(entry for entry in response["kinds"] if entry["kind"] == kind)["lane"] == lane
+
+    await choose("presence_question", "now")
+    await choose("vacuum_offer", "now")
+    await choose("temperature", "digest")
+    await choose("lock", "never")
+    await choose("door", "never")
+
+    assert (
+        engine.notify(
+            "routine:run:1", "Someone home?", "Check", group="presence_nudge", tier="normal"
+        )
+        == "queued"
+    )
+    assert engine.notify("vacuum:offer:1", "Vacuum?", "Start now?") == "queued"
+    assert engine.notify("temp_guard:1", "Too cold", "Check", tier="urgent") == "digest"
+    assert engine.notify("lock:1", "Lock", "Unlocked", tier="urgent") == "muted"
+    monkeypatch.setattr(
+        engine.house, "value", lambda name: "Sleep" if name == "house_mode" else None
+    )
+    assert engine.notify("door_watch:1", "Door", "Opened", tier="urgent") == "queued"
+
+    await choose("presence_question", "never")
+    assert (
+        engine.notify(
+            "routine:run:1", "Someone home?", "Check", group="presence_nudge", tier="normal"
+        )
+        == "queued"
+    )
+    assert len(pushes) == 3
+    assert [(row["home_kind"], row.get("category")) for row in pushes] == [
+        ("presence_question", "presence"),
+        ("vacuum_offer", "vacuum"),
+        ("door_sleep", None),
+    ]
+    assert engine.notifications.preview()["lines"] == ["Too cold: Check"]
+
+    await engine.close()
+    engine = await restart(core, clock)
+    rows = {entry["kind"]: entry for entry in engine.notifications.interruptions()}
+    assert rows["presence_question"]["lane"] == "never"
+    assert rows["temperature"]["lane"] == "digest"
+    assert rows["door_sleep"]["lane"] == "now"

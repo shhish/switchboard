@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from .domains.common import sanitize_text
 from .errors import CapabilityError
 from .monitor import STATE_RANK, SYSTEM_PROBE, display_name
+from .names import known_name
 from .secretscan import PATTERNS, TOKENISH, looks_secret
 
 DAY = 86400
@@ -87,8 +88,7 @@ def probe_names(core):
 
 
 def require_probe(core, name):
-    if name not in probe_names(core):
-        raise CapabilityError("not_found", "Unknown configured probe")
+    return known_name(name, probe_names(core), "probe")
 
 
 def label(core, name):
@@ -207,7 +207,9 @@ def audit_events(core, since, now, *, service=None):
             )
 
 
-def monitor_events(core, since, now, *, service=None):
+def monitor_events(core, since, now, *, service=None, blips=True):
+    """Service incidents. Without `blips`: only outages of a minute or more, and none of the
+    Mac's own pressure, which changes state dozens of times a day."""
     db = core.storage.db
     groups = defaultdict(list)
     for row in db.execute(
@@ -218,12 +220,16 @@ def monitor_events(core, since, now, *, service=None):
     ):
         groups[row["name"]].append(dict(row))
     for name, rows in groups.items():
+        if not blips and name == "host-pressure":
+            continue
+        if service is None and name.startswith(("storage:", "smart:")):
+            continue  # Disk alerts have their own channel; a disk's serial is no service name.
         previous = db.execute(
             "SELECT * FROM monitor_events WHERE name=? AND at<? ORDER BY at DESC, id DESC LIMIT 1",
             (name, since),
         ).fetchone()
         down = previous if previous and previous["status"] == "down" else None
-        items = []
+        items, minor = [], set()
         for row in rows:
             at, state = row["at"], row["status"]
             verb, severity, detail = state, "info", None
@@ -237,6 +243,8 @@ def monitor_events(core, since, now, *, service=None):
                 detail = f"Back at {clock(at, minutes=True)}"
                 # Collapse only a down event actually inside the requested window.
                 items = [item for item in items if item[0]["id"] != down["id"]]
+                if at - down["at"] < 60:
+                    minor.add(row["id"])
                 down = None
             elif state == "degraded":
                 verb, title, severity = "slow", f"{label(core, name)} is slow", "warning"
@@ -246,6 +254,8 @@ def monitor_events(core, since, now, *, service=None):
                 verb, severity = "recovered", "good"
                 if row["previous"] == "unknown" and not row["incident_id"]:
                     continue  # Initial healthy observation is not an owner activity.
+            if state != "down" and verb != "recovered" or title.endswith("is back up"):
+                minor.add(row["id"])
             items.append(
                 (
                     row,
@@ -262,6 +272,9 @@ def monitor_events(core, since, now, *, service=None):
                     ),
                 )
             )
+        if not blips:
+            yield from (item for row, item in items if row["id"] not in minor)
+            continue
         # Group changes within a ten-minute span (not an unbounded chain of flaps).
         clusters = []
         for row in rows:
@@ -294,12 +307,16 @@ def feed(core, args, now=None):
     since = since_argument(args.get("since"), now)
     kinds = args.get("kinds", ["agent", "owner", "server"])
     events = []
+    limit = args.get("limit", 100)
     if "agent" in kinds or "owner" in kinds:
         events.extend(e for e in audit_events(core, since, now) if e["kind"] in kinds)
     if "server" in kinds:
-        events.extend(monitor_events(core, since, now))
+        incidents = list(monitor_events(core, since, now))
+        # A week of blips once filled the whole answer, so it reached back one day (2026-12-22).
+        if len(events) + len(incidents) > limit:
+            incidents = monitor_events(core, since, now, blips=False)
+        events.extend(incidents)
     events.sort(key=lambda e: (e["at"], e["id"]), reverse=True)
-    limit = args.get("limit", 100)
     return {
         "status": "ok",
         "since": iso(since),
@@ -335,7 +352,7 @@ def pulse(core, args, now=None):
     now = time.time() if now is None else now
     hours, name = args.get("hours", 24), args.get("name")
     if name:
-        require_probe(core, name)
+        name = require_probe(core, name)
     end_hour = now // 3600 * 3600
     start = end_hour - (hours - 1) * 3600
     db = core.storage.db
@@ -398,8 +415,7 @@ def pulse(core, args, now=None):
 
 def service_history(core, args, now=None):
     now = time.time() if now is None else now
-    name = args["name"]
-    require_probe(core, name)
+    name = require_probe(core, args["name"])
     since = now - args.get("days", 7) * DAY
     db = core.storage.db
     current = db.execute("SELECT * FROM monitor_state WHERE name=?", (name,)).fetchone()

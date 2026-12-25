@@ -21,12 +21,25 @@ from .nws import NWS
 from .things import Things
 
 MAX_BODY = 8 * 1024 * 1024
+# HomeRelay scene write errors (docs/API.md, Scenes) passed through as home_<code>.
+HOME_SCENE_ERRORS = frozenset(
+    {"bad_request", "forbidden", "invalid_value", "not_found", "scene_busy", "scene_edit_failed"}
+)
+HOME_SCENE_ERROR_LIMIT = 8192
 
 
 # Desktop apps that answer only while open. Closed is expected, not a fault; a wrong
 # answer while open still reports down.
 ON_DEMAND = {
     "ps5upload": "optional: PS5Upload app not open; console details and games need it",
+}
+ROBOROCK_ERRORS = {
+    400: ("invalid_arguments", "Roborock bridge rejected the request"),
+    401: ("backend_auth", "Roborock bridge rejected its bearer token"),
+    409: ("nothing_to_resume", "The vacuum has no paused run to carry on"),
+    502: ("backend_error", "Roborock bridge reported a device error"),
+    503: ("backend_disabled", "Ask the owner to run the Roborock bridge sign-in"),
+    504: ("backend_timeout", "Roborock bridge timed out waiting for the robot"),
 }
 
 
@@ -65,7 +78,7 @@ class Backends:
         headers = {}
         try:
             token_key = "control_token_file" if name == "home" and control else "token_file"
-            if name in ("home", "plex") and not settings.get(token_key):
+            if name in ("home", "plex", "roborock") and not settings.get(token_key):
                 raise ValueError
             if settings.get(token_key):
                 token = read_private(Path(settings[token_key]).expanduser())
@@ -100,7 +113,12 @@ class Backends:
         # This method is internal only. The capability registry never exposes it.
         settings = self.settings(name)
         method = method or ("POST" if payload is not None else "GET")
-        headers = {**self.headers(name, control=method != "GET"), **(extra_headers or {})}
+        headers = (
+            {}
+            if name == "roborock" and path == "/health"
+            else self.headers(name, control=method != "GET")
+        )
+        headers.update(extra_headers or {})
         if name == "home" and (cause := ROUTINE_CAUSE.get()):
             headers["X-HomeRelay-Cause"] = cause
         if name in ("tautulli", "lazylibrarian"):
@@ -125,16 +143,33 @@ class Backends:
                 **({"timeout": aiohttp.ClientTimeout(total=60)} if name == "lazylibrarian" else {}),
             ) as response:
                 if response.status >= 300:
+                    if (
+                        name == "roborock"
+                        and path != "/health"
+                        and response.status in ROBOROCK_ERRORS
+                    ):
+                        raise CapabilityError(*ROBOROCK_ERRORS[response.status])
                     code = "backend_ambiguous" if response.status == 409 else "backend_error"
-                    if name == "home" and path.startswith("/scenes/") and response.status == 403:
+                    if name == "home" and path.startswith("/scenes/"):
+                        # Keep HomeRelay's documented error code (never its message) so a
+                        # failed scene sync says why instead of a bare backend_error.
                         try:
-                            body = json.loads(await response.content.read(8192))
-                            if body["error"]["code"] == "scene_protected":
-                                raise CapabilityError(
-                                    "scene_protected", "Apple Home protects this scene"
-                                )
-                        except (ValueError, TypeError, KeyError):
-                            pass
+                            await response.content.readexactly(HOME_SCENE_ERROR_LIMIT + 1)
+                        except asyncio.IncompleteReadError as exc:
+                            try:
+                                remote = json.loads(exc.partial)["error"]["code"]
+                            except (ValueError, TypeError, KeyError, RecursionError):
+                                remote = None
+                        else:
+                            remote = None  # Over the limit.
+                        if remote == "scene_protected":
+                            raise CapabilityError(
+                                "scene_protected", "Apple Home protects this scene"
+                            )
+                        if isinstance(remote, str) and remote in HOME_SCENE_ERRORS:
+                            raise CapabilityError(
+                                f"home_{remote}", f"home: HTTP {response.status} {remote}"
+                            )
                     raise CapabilityError(code, f"{name}: HTTP {response.status}; run sb doctor")
                 if name == "home" and method == "DELETE" and response.status == 204:
                     return None
@@ -226,8 +261,8 @@ class Backends:
             # Authenticated endpoints, so a stale key after a migration shows as down.
             "overseerr": "/api/v1/auth/me",
             "home": "/health",
-            "frame": "/api/state",
             "ps5upload": "/api/version",
+            "roborock": "/health",
             "plex": "/library/sections",
             "tautulli": "/api/v2",
             # Authenticated getVersion, so a wrong key shows as down.
@@ -255,10 +290,6 @@ class Backends:
                 data = await self.get(name, paths[name], params=params)
             if not isinstance(data, dict):
                 raise CapabilityError("backend_invalid", f"{name}: invalid health response")
-            if name == "frame" and not all(
-                isinstance(data.get(key), list) for key in ("events", "todos")
-            ):
-                raise CapabilityError("backend_invalid", "frame: missing events/todos")
             if name == "plex" and not isinstance(data.get("MediaContainer"), dict):
                 raise CapabilityError("backend_invalid", "plex: invalid health response")
             if name == "tautulli":
@@ -273,6 +304,8 @@ class Backends:
                     raise CapabilityError("backend_invalid", "home: invalid homes response")
             if name == "home" and data.get("homekit") != "ready":
                 return {"status": "degraded", "reason": "HomeKit not ready; check Home permission"}
+            if name == "roborock" and data.get("state") != "ok":
+                return {"status": "degraded", "reason": "Roborock bridge reports unhealthy"}
             if isinstance(data, dict) and data.get("status") in ("degraded", "down", "error"):
                 return {"status": "degraded", "reason": "backend reports unhealthy"}
             if name == "orb" and "error" in data:

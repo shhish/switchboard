@@ -13,13 +13,14 @@ from uuid import uuid4
 
 import aiohttp
 
-from .alert_config import ntfy_url
+from .alert_config import ntfy_url, webhook_url
 from .auth import read_private
 
 BACKOFF_MINUTES = (1, 2, 5, 15, 30, 60)
 MAX_AGE_S = 86400
 RETENTION_S = 14 * 86400
 SMTP_DEADLINE_S = 30
+WEBHOOK_TIMEOUT_S = 5
 
 
 class AlertDelivery:
@@ -45,6 +46,10 @@ class AlertDelivery:
             raise ValueError("Invalid alert credential file")
         if channel == "ntfy":
             ntfy_url(values["url"], self.config.alerts)
+        if channel == "webhook":
+            values["url"] = webhook_url(settings["url"])
+            if not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", values["token"]):
+                raise ValueError("Invalid webhook credential file")
         for key in ("from", "to") if channel == "email" else ():
             # One mailbox per file; prevent header/envelope injection and ambiguous lists.
             if not values[key].isascii() or not re.fullmatch(
@@ -55,7 +60,10 @@ class AlertDelivery:
 
     def config_status(self):
         result = {}
-        for channel in self.channels():
+        channels = self.channels()
+        if "webhook" in self.config.alerts:
+            channels.append("webhook")
+        for channel in channels:
             try:
                 self.secrets(channel)
                 result[channel] = {"status": "ok", "reason": "valid private files and host"}
@@ -71,8 +79,22 @@ class AlertDelivery:
         now = time.time() if now is None else now
         if payload["kind"] == "recovery":
             self.supersede(dedupe_key.split(":", 1)[0], now)
+        channels = self.channels()
+        if payload["kind"] == "routine":
+            # The fallback retains the same row and ID even when the channel changes.
+            existing = self.db.execute(
+                "SELECT id FROM alert_outbox WHERE dedupe_key=? AND channel IN ('webhook','ntfy')",
+                (dedupe_key,),
+            ).fetchone()
+            if existing:
+                return [existing["id"]]
+            channels = (
+                ["webhook"]
+                if "webhook" in self.config.alerts
+                else [channel for channel in channels if channel == "ntfy"]
+            )
         ids = []
-        for channel in self.channels():
+        for channel in channels:
             ident = "alert_" + uuid4().hex
             self.db.execute(
                 "INSERT OR IGNORE INTO alert_outbox "
@@ -164,8 +186,7 @@ class AlertDelivery:
 
     def recover_interrupted(self, now):
         with self.db:
-            # An interrupted digest may have reached the destination. Neither transport
-            # can deduplicate it, so expose that ambiguity without sending it again.
+            # An interrupted delivery may have reached the destination already.
             self.db.execute(
                 "UPDATE alert_outbox SET failed_at=?, last_error_code='uncertain' "
                 "WHERE sending_at IS NOT NULL AND delivered_at IS NULL AND failed_at IS NULL",
@@ -201,20 +222,43 @@ class AlertDelivery:
                     self.record_channel(row["channel"], now, "expired")
                 continue
             payload = json.loads(row["payload"])
-            if row["dedupe_key"].startswith("home-digest:"):
+            channel = row["channel"]
+            if channel == "email" and payload["kind"] == "routine":
+                with self.db:
+                    self.db.execute(
+                        "UPDATE alert_outbox SET superseded_at=? WHERE id=?", (now, row["id"])
+                    )
+                continue
+            if channel == "webhook" or row["dedupe_key"].startswith("home-digest:"):
                 with self.db:
                     self.db.execute(
                         "UPDATE alert_outbox SET sending_at=? WHERE id=?", (now, row["id"])
                     )
             try:
-                await self.send(row["channel"], payload)
+                if channel == "webhook":
+                    try:
+                        await self.send_webhook(row, payload, now)
+                    except (
+                        aiohttp.ClientError,
+                        TimeoutError,
+                        OSError,
+                        ValueError,
+                        KeyError,
+                    ) as exc:
+                        if "ntfy" not in self.config.alerts:
+                            raise
+                        with self.db:
+                            self.record_channel("webhook", now, self.error_code(exc))
+                            self.db.execute(
+                                "UPDATE alert_outbox SET channel='ntfy' WHERE id=?", (row["id"],)
+                            )
+                        channel = "ntfy"
+                        await self.send(channel, payload)
+                else:
+                    await self.send(channel, payload)
                 code = None
-            except (aiohttp.ClientError, TimeoutError):
-                code = "transport_failed"
-            except (OSError, ValueError, UnicodeError):
-                code = "delivery_failed"
-            except Exception:
-                code = "delivery_failed"
+            except Exception as exc:
+                code = self.error_code(exc)
             attempts = row["attempts"] + 1
             completed = time.time() if real_clock else now
             delay = BACKOFF_MINUTES[min(attempts - 1, len(BACKOFF_MINUTES) - 1)] * 60
@@ -228,7 +272,7 @@ class AlertDelivery:
                         "UPDATE monitor_state SET notified=1, alerted=1 WHERE incident_id=?",
                         (row["dedupe_key"].split(":", 1)[0],),
                     )
-                self.record_channel(row["channel"], completed, code)
+                self.record_channel(channel, completed, code)
                 self.db.execute(
                     "UPDATE alert_outbox SET attempts=?, next_attempt_at=?, delivered_at=?, "
                     "last_error_code=?, sending_at=NULL WHERE id=?",
@@ -240,6 +284,35 @@ class AlertDelivery:
                         row["id"],
                     ),
                 )
+
+    @staticmethod
+    def error_code(exc):
+        if isinstance(exc, (aiohttp.ClientError, TimeoutError)):
+            return "transport_failed"
+        return "delivery_failed"
+
+    async def send_webhook(self, row, payload, sent_at):
+        async with asyncio.timeout(WEBHOOK_TIMEOUT_S):
+            values = await asyncio.to_thread(self.secrets, "webhook")
+            data = {
+                "id": row["id"],
+                "at": payload.get("at", row["created_at"]),
+                "tier": payload["tier"],
+                "kind": payload.get("home_kind", "other"),
+                "title": payload["title"],
+                "message": payload["body"],
+                "sent_at": sent_at,
+            }
+            if "category" in payload:
+                data["category"] = payload["category"]
+            async with self.session.post(
+                values["url"],
+                json=data,
+                allow_redirects=False,
+                headers={"Authorization": f"Bearer {values['token']}"},
+            ) as response:
+                if not 200 <= response.status < 300:
+                    raise ValueError("Webhook delivery rejected")
 
     def record_channel(self, channel, now, code):
         self.db.execute("INSERT OR IGNORE INTO alert_channel_state(channel) VALUES (?)", (channel,))

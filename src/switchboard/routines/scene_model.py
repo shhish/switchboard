@@ -225,6 +225,16 @@ def selected(scenes, name, values):
     return scene, scene["rooms"], path
 
 
+def unknown_scene_rooms(scenes, name, rooms):
+    known = {
+        room.casefold()
+        for branch in branches(scenes, name)
+        if branch is not None
+        for room in branch[1]
+    }
+    return [room for room in rooms if room.casefold() not in known]
+
+
 def dusk(elevation, start, end):
     fraction = min(1, max(0, (6 - elevation) / 12)) if elevation is not None else 0
     return round(start + (end - start) * fraction)
@@ -400,18 +410,23 @@ def scene_targets(model, name, index):
     return targets
 
 
-def eligible(action, index, scene):
-    if not scene["only_if_on"]:
+def eligible(action, index, scene, *, only_on=False):
+    if not (scene["only_if_on"] or only_on):
         return action.values
     device = index.accessories[action.accessory_id]
     char = power(device, index)
     if not device["reachable"] or not char or not same(char["value"], True):
         return {}
-    return {key: value for key, value in action.values.items() if key != "on"}
+    if scene["only_if_on"]:
+        return {key: value for key, value in action.values.items() if key != "on"}
+    return action.values
 
 
-def current_scene(model, name, index, values, elevation):
+def current_scene(model, name, index, values, elevation, *, rooms=None):
     scene, looks, variant = selected(model["scenes"], name, values)
+    if rooms is not None:
+        selected_rooms = {room.casefold() for room in rooms}
+        looks = {room: look for room, look in looks.items() if room.casefold() in selected_rooms}
     actions, notes, gaps, problems = resolve(looks, index, values, elevation)
     return scene, variant, actions, notes, gaps, problems
 

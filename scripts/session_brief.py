@@ -79,6 +79,11 @@ def format_board(data, now=None, budget=BUDGET):
             continue
         if not entry.get("answered_by") or entry["answered_by"] == entry.get("from"):
             continue
+        # Switchboard ran the approved action itself, or the owner declined it (no
+        # result). Only a failed action leaves something to act on.
+        action = entry.get("action")
+        if action and action.get("result") != "failed":
+            continue
         # An agent already acted on the card after the answer: no longer news.
         card = cards_by_ref.get(entry.get("card")) or {}
         answered, updated = when(entry.get("answered")), when(card.get("updated"))
@@ -332,10 +337,12 @@ def session_context(sb, event=None):
     # Both calls have their own three-second deadline; a down server costs one
     # deadline rather than two, and either part can succeed independently.
     with ThreadPoolExecutor(max_workers=3) as pool:
-        memory = pool.submit(fetch, sb, ["memory", "brief"])
+        # Claude Code loads its own memory index, and the shared entries were imported from
+        # it: this brief gave every session a second, cut-off copy (3.6 of 6 KB).
+        memory = pool.submit(fetch, sb, ["memory", "brief"]) if CLIENT != "claude" else None
         board = pool.submit(fetch, sb, ["call", "board_list", "--json", '{"limit":40}'])
         agents = pool.submit(agent_context, sb, event) if event else None
-        brief, raw = memory.result()[:6000], board.result()
+        brief, raw = memory.result()[:6000] if memory else "", board.result()
         coordination = agents.result() if agents else ""
     try:
         board_budget = BUDGET - len(coordination) - 2 if coordination else BUDGET

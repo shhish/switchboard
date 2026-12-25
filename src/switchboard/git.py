@@ -8,18 +8,25 @@ from urllib.parse import quote
 
 import yaml
 
+from .client_timeout import CI_WAIT_DEFAULT_S
 from .domains.common import sanitize_text
 from .errors import CapabilityError
-from .gitea import SLUG
+from .gitea import PAGE_SIZE, SLUG, GiteaHTTPError
 from .localgit import LocalGit
 from .services import redact_line
 
 SHA = re.compile(r"[0-9a-fA-F]{40,64}")
 REPO_BUDGET = 25
+MAX_PR_PAGE = 1_000_000
 WORKFLOW_BUDGET = 30
 WORKFLOW_BYTES = 64 * 1024
 TAG = r"v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?"
 ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+CLOSING_REF = re.compile(
+    rf"\b(?:clos(?:e|es|ed)|fix(?:es|ed)?|resolv(?:e|es|ed))\s+"
+    rf"(?:(?P<repo>(?:{SLUG}/)?{SLUG}))?#(?P<number>[1-9][0-9]{{0,9}})\b",
+    re.IGNORECASE | re.ASCII,
+)
 
 
 class _LandReadTimeout(TimeoutError):
@@ -330,9 +337,42 @@ class Git:
 
     async def prs(self, args):
         limit = args.get("limit", 20)
+        params = {"state": args.get("state", "open"), "sort": "recentupdate"}
+
+        def list_row(repo, data):
+            row = self.pr_row(repo, data)
+            body = data.get("body")
+            refs = (
+                (
+                    f"{self.repo(match['repo']) if match['repo'] else repo}#{match['number']}"
+                    if not match["repo"] or "/" not in match["repo"]
+                    else f"{match['repo']}#{match['number']}"
+                )
+                for match in CLOSING_REF.finditer(body if isinstance(body, str) else "")
+            )
+            row["closing_refs"] = list(dict.fromkeys(refs))[:50]
+            return row
+
+        next_page = None
         if "repo" in args:
-            repos, truncated = [{"full_name": self.repo(args["repo"])}], False
+            repo = self.repo(args["repo"])
+            path = self.path(repo) + "/pulls"
+            page = args.get("page", 1)
+            params["limit"] = min(limit, PAGE_SIZE)
+            data = await self.api.page(path, {**params, "page": page})
+            truncated = len(data) > limit or (
+                len(data) == limit
+                and (
+                    page == MAX_PR_PAGE
+                    or bool(await self.api.page(path, {**params, "page": page + 1}))
+                )
+            )
+            rows = [list_row(repo, row) for row in data[:limit]]
+            if truncated and page < MAX_PR_PAGE:
+                next_page = page + 1
         else:
+            if "page" in args:
+                raise CapabilityError("invalid_arguments", "Paging requires a repository")
             repos, truncated = await self.repositories()
             if args.get("state", "open") == "open":
                 # Repo search reports open PR counts, so skip repos with none.
@@ -340,41 +380,53 @@ class Git:
             if len(repos) > REPO_BUDGET:  # newest-updated first; bound backend fan-out
                 repos, truncated = repos[:REPO_BUDGET], True
 
-        async def one(data):
-            repo = self.repo(data["full_name"])
-            rows, cut = await self.api.pages(
-                self.path(repo) + "/pulls",
-                params={"state": args.get("state", "open"), "sort": "recentupdate"},
-                cap=limit + 1,
-            )
-            return [self.pr_row(repo, row) for row in rows], cut
+            async def one(data):
+                repo = self.repo(data["full_name"])
+                rows, cut = await self.api.pages(
+                    self.path(repo) + "/pulls", params=params, cap=limit + 1
+                )
+                return [list_row(repo, row) for row in rows], cut
 
-        batches = await bounded_map(one, repos)
-        rows = [row for batch, _ in batches for row in batch]
-        rows.sort(key=lambda row: row["updated"], reverse=True)
-        truncated = truncated or any(cut for _, cut in batches) or len(rows) > limit
+            batches = await bounded_map(one, repos)
+            rows = [row for batch, _ in batches for row in batch]
+            rows.sort(key=lambda row: row["updated"], reverse=True)
+            truncated = truncated or any(cut for _, cut in batches) or len(rows) > limit
 
         async def with_ci(row):
-            row["ci_state"] = (await self.ci(row["repo"], row["head_sha"]))["state"]
+            try:
+                row["ci_state"] = (await self.ci(row["repo"], row["head_sha"]))["state"]
+            except CapabilityError:
+                row["ci_state"] = "unknown"
             return row
 
-        return {
+        result = {
             "status": "ok",
-            "prs": await bounded_map(with_ci, rows[:limit]),
+            "prs": await bounded_map(with_ci, rows[:limit])
+            if args.get("include_ci", True)
+            else rows[:limit],
             "limit": limit,
             "truncated": truncated,
         }
+        if next_page is not None:
+            result["next_page"] = next_page
+        return result
 
     async def pr(self, args):
         repo = self.repo(args["repo"])
         path = self.path(repo) + f"/pulls/{args['number']}"
         data = mapping(await self.api.request(path))
         row = self.pr_row(repo, data)
-        files, fcut = await self.api.pages(path + "/files", cap=100)
-        commits, ccut = await self.api.pages(path + "/commits", cap=100)
-        reviews, rcut = await self.api.pages(path + "/reviews", cap=100)
+        body = data.get("body") or ""
+        row["body"] = text(body, 6000)
+        if args.get("summary", False):
+            return {"status": "ok", "pr": row, "truncated": len(body) > 6000}
+        (files, fcut), (commits, ccut), (reviews, rcut), ci = await asyncio.gather(
+            self.api.pages(path + "/files", cap=100),
+            self.api.pages(path + "/commits", cap=100),
+            self.api.pages(path + "/reviews", cap=100),
+            self.ci(repo, row["head_sha"]),
+        )
         row.update(
-            body=text(data.get("body"), 6000),
             files=[
                 {
                     "path": text(f.get("filename"), 1024),
@@ -397,16 +449,12 @@ class Git:
                 }
                 for r in reviews
             ],
-            ci=await self.ci(repo, row["head_sha"]),
+            ci=ci,
         )
         return {
             "status": "ok",
             "pr": row,
-            "truncated": fcut
-            or ccut
-            or rcut
-            or row["ci"]["truncated"]
-            or len(data.get("body") or "") > 6000,
+            "truncated": fcut or ccut or rcut or row["ci"]["truncated"] or len(body) > 6000,
         }
 
     async def ci_runs(self, args):
@@ -442,6 +490,69 @@ class Git:
             "truncated": truncated or len(rows) > limit or any(run["truncated"] for run in runs),
         }
 
+    async def failed_jobs(self, repo, run_id, timeout_s):
+        # Diagnostics are best effort. Unavailable job metadata must not change the CI result.
+        try:
+            async with asyncio.timeout(timeout_s):
+                jobs, _ = await self.api.pages(
+                    self.path(repo) + f"/actions/runs/{run_id}/jobs", key="jobs", cap=20
+                )
+        except (CapabilityError, TimeoutError):
+            return []
+        failures = []
+        for job in jobs:
+            job_id = job.get("id")
+            if job.get("conclusion") != "failure" or type(job_id) is not int or job_id < 1:
+                continue
+            steps = job.get("steps")
+            failures.append(
+                {
+                    "run_id": run_id,
+                    "job_id": job_id,
+                    "name": redact_line(text(job.get("name"))),
+                    "failed_steps": [
+                        redact_line(text(step.get("name")))
+                        for step in (steps if isinstance(steps, list) else [])
+                        if isinstance(step, dict) and step.get("conclusion") == "failure"
+                    ][:10],
+                }
+            )
+        return failures
+
+    async def land_ci_failure(self, repo, ci, budget):
+        failed = [run for run in ci["runs"] if run["conclusion"] == "failure"][:10]
+        failures = []
+        if budget > 0:
+            jobs = await asyncio.gather(
+                *(self.failed_jobs(repo, run["id"], budget) for run in failed[:5])
+            )
+            failures = [job for run_jobs in jobs for job in run_jobs]
+        details = {
+            "sha": ci["sha"],
+            "failed_runs": [run["id"] for run in failed],
+            "failed_checks": [
+                redact_line(check["name"])
+                for check in ci["checks"]
+                if check["state"] in ("failure", "error")
+            ][:10],
+            "failed_jobs": failures[:10],
+        }
+        title_runs = {
+            run["id"]
+            for run in failed
+            if run["event"] == "pull_request"
+            and run["path"].partition("@")[0] == ".gitea/workflows/validate.yml"
+        }
+        if any(
+            job["run_id"] in title_runs and "PR title convention" in job["failed_steps"]
+            for job in failures
+        ):
+            details["reason"] = (
+                "PR title convention failed. Use type(scope): summary "
+                "and wait for CI on the edited PR."
+            )
+        return details
+
     async def ci_log(self, args):
         repo = self.repo(args["repo"])
         data = await self.api.request(
@@ -471,7 +582,7 @@ class Git:
 
         require_one(args, "number", "ref")
         repo = self.repo(args["repo"])
-        timeout_s = args.get("timeout_s", 300)
+        timeout_s = args.get("timeout_s", CI_WAIT_DEFAULT_S)
         start_time = self.clock()
         deadline = start_time + timeout_s
 
@@ -566,12 +677,14 @@ class Git:
             invalid()
         return {"status": "done", "repo": repo, "number": args["number"], "comment_id": data["id"]}
 
-    async def pr_merge(self, args):
+    async def pr_merge(self, args, *, expected_head=None):
         repo = self.repo(args["repo"])
         self.require_write(repo)
         path = self.path(repo) + f"/pulls/{args['number']}"
         data = mapping(await self.api.request(path))
         row = self.pr_row(repo, data)
+        if expected_head is not None and row["head_sha"] != expected_head:
+            raise CapabilityError("git_head_changed", "PR head changed while landing")
         if (
             row["state"] != "open"
             or data.get("draft") is not False
@@ -592,10 +705,16 @@ class Git:
                 "This repository runs CI on pull requests; wait for its checks instead of "
                 "allow_no_checks",
             )
+        # A mirrored repository allows only fast-forwards: a merge commit would go public.
+        method = args.get("method")
+        if method is None:
+            method = (data["base"].get("repo") or {}).get("default_merge_style")
+        if method not in ("merge", "squash", "rebase", "fast-forward-only"):
+            method = "merge"
         await self.api.request(
             path + "/merge",
             payload={
-                "Do": args.get("method", "merge"),
+                "Do": method,
                 "delete_branch_after_merge": args.get("delete_branch", True),
                 "head_commit_id": row["head_sha"],
             },
@@ -674,6 +793,14 @@ class Git:
         def done(status, **extra):
             return {"status": status, "repo": repo, "number": number, "steps": steps, **extra}
 
+        def transient(exc):
+            return exc.code == "backend_down" or (
+                isinstance(exc, GiteaHTTPError) and 500 <= exc.status < 600
+            )
+
+        def failure(exc):
+            return str(exc) if isinstance(exc, GiteaHTTPError) else exc.code
+
         async def read_with_retry(call, read, *args):
             delay = 5
             while (remaining := deadline - self.clock()) > 0:
@@ -685,10 +812,13 @@ class Git:
                 except TimeoutError:
                     break
                 except CapabilityError as exc:
-                    if exc.code not in ("backend_down", "backend_invalid"):
-                        step("backend_error", f"{call}: {exc.code}")
+                    if not transient(exc) and exc.code != "backend_invalid":
+                        step("backend_error", f"{call}: {failure(exc)}")
                         raise
-                    step("backend_retry", call)
+                    step(
+                        "backend_retry",
+                        f"{call}: {failure(exc)}" if isinstance(exc, GiteaHTTPError) else call,
+                    )
                 remaining = deadline - self.clock()
                 if remaining > 0:
                     await self.sleep(min(delay, remaining))
@@ -699,7 +829,29 @@ class Git:
             data = mapping(await self.api.request(path))
             return data, self.pr_row(repo, data)
 
-        async def rebase():
+        def closed_or_draft(row):
+            if row["state"] != "open":
+                return "PR is closed"
+            if row["draft"]:
+                return "PR is a draft"
+            return None
+
+        async def rebase(row, *, force=False):
+            if not force and row["mergeable"]:
+                # Count commits that are on the base and missing from the PR head.
+                # Gitea 28 returns HTTP 500 when asked to rebase an up-to-date head.
+                try:
+                    base = await self.branch_sha(repo, row["base"])
+                    comparison = await self.api.request(
+                        f"{self.path(repo)}/compare/{row['head_sha']}...{base}",
+                        params={"limit": 1},
+                    )
+                    count = mapping(comparison).get("total_commits")
+                    if type(count) is int and count == 0:
+                        step("rebase_up_to_date")
+                        return
+                except CapabilityError:
+                    pass  # A fork head may be unavailable to the compare API.
             step("rebase")
             try:
                 await self.api.request(path + "/update", method="POST", params={"style": "rebase"})
@@ -723,13 +875,14 @@ class Git:
                 data, row = await read_with_retry("pr_read", read_pr)
                 if row["merged"]:
                     return done("merged", merged_sha=text(data.get("merge_commit_sha"), 64))
-                if row["state"] != "open":
-                    return done("blocked", reason="PR is closed")
+                if reason := closed_or_draft(row):
+                    return done("blocked", reason=reason)
                 if rebases == 0 or not row["mergeable"]:
                     if rebases >= 3:
                         return done("blocked", reason="still not mergeable after 3 rebases")
                     rebases += 1
-                    await rebase()
+                    async with asyncio.timeout(max(0, deadline - self.clock())):
+                        await rebase(row)
                     continue
                 head_sha = row["head_sha"]
                 ci = await read_with_retry("ci_read", self.ci, repo, head_sha)
@@ -740,9 +893,15 @@ class Git:
                     ci = await read_with_retry("ci_read", self.ci, repo, head_sha)
                 step("ci", ci["state"])
                 if ci["state"] == "failure":
-                    failed = [r["id"] for r in ci["runs"] if r.get("conclusion") == "failure"]
-                    if retries <= 0 or not failed:
-                        return done("ci_failed", sha=head_sha, failed_runs=failed[:10])
+                    details = await self.land_ci_failure(repo, ci, min(5, deadline - self.clock()))
+                    failed = details["failed_runs"]
+                    if (
+                        retries <= 0
+                        or not failed
+                        or "reason" in details
+                        or self.clock() >= deadline
+                    ):
+                        return done("ci_failed", **details)
                     # Only spend a retry once the Mac is no longer critical: load flakes repeat.
                     while await load_level() == "critical":
                         if self.clock() >= deadline:
@@ -759,34 +918,54 @@ class Git:
                     await self.sleep(20)
                     continue
                 step("merge")
-                try:
-                    merged = await self.pr_merge(
-                        {
-                            "repo": repo,
-                            "number": number,
-                            "method": args.get("method", "merge"),
-                            "delete_branch": args.get("delete_branch", True),
-                            "allow_no_checks": args.get("allow_no_checks", False),
-                        }
-                    )
-                except CapabilityError as exc:
-                    data, row = await read_with_retry("pr_read", read_pr)
-                    if row["merged"]:
-                        merged_sha = text(data.get("merge_commit_sha"), 64)
-                        step("merged_after_error", exc.code)
-                        return done("merged", merged_sha=merged_sha)
-                    if exc.code in ("git_merge_denied", "backend_error") and rebases < 3:
-                        step("merge_refused", exc.code)
-                        rebases += 1
-                        await rebase()
-                        continue
-                    return done("blocked", reason=exc.code)
-                step("merged", merged["merged_sha"])
-                return done("merged", merged_sha=merged["merged_sha"])
+                merge_args = {
+                    "repo": repo,
+                    "number": number,
+                    "method": args.get("method"),
+                    "delete_branch": args.get("delete_branch", True),
+                    "allow_no_checks": args.get("allow_no_checks", False),
+                }
+                delay = 5
+                while (remaining := deadline - self.clock()) > 0:
+                    try:
+                        async with asyncio.timeout(remaining):
+                            merged = await self.pr_merge(merge_args, expected_head=head_sha)
+                    except CapabilityError as exc:
+                        # A failed receipt can follow a successful merge. Read before any retry.
+                        data, row = await read_with_retry("pr_read", read_pr)
+                        if row["merged"]:
+                            merged_sha = text(data.get("merge_commit_sha"), 64)
+                            step("merged_after_error", failure(exc))
+                            return done("merged", merged_sha=merged_sha)
+                        if reason := closed_or_draft(row):
+                            return done("blocked", reason=reason)
+                        if row["head_sha"] != head_sha:
+                            step("head_changed")
+                            break  # Wait for CI on the new exact head in the outer loop.
+                        if transient(exc):
+                            step("backend_retry", f"merge: {failure(exc)}")
+                            await self.sleep(min(delay, max(0, deadline - self.clock())))
+                            delay = min(delay * 2, 30)
+                            if self.clock() >= deadline:
+                                return done("timeout", reason=f"merge: {failure(exc)}")
+                            continue
+                        if exc.code in ("git_merge_denied", "backend_error") and rebases < 3:
+                            step("merge_refused", failure(exc))
+                            rebases += 1
+                            async with asyncio.timeout(max(0, deadline - self.clock())):
+                                await rebase(row, force=True)
+                            break
+                        return done("blocked", reason=failure(exc))
+                    step("merged", merged["merged_sha"])
+                    return done("merged", merged_sha=merged["merged_sha"])
+                else:
+                    return done("timeout", reason="Merge did not finish")
         except _LandReadTimeout as exc:
             return done("timeout", reason=str(exc))
+        except TimeoutError:
+            return done("timeout", reason="Gitea operation exceeded landing deadline")
         except CapabilityError as exc:
-            return done("blocked", reason=exc.code)
+            return done("blocked", reason=failure(exc))
 
     async def tag_create(self, args):
         repo = self.repo(args["repo"])

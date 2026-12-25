@@ -19,7 +19,7 @@ from switchboard.board import Board
 from switchboard.config import Config, validate_board
 from switchboard.domains.board import ASK_MEDIA_MAX_BYTES
 from switchboard.policy import Policy
-from switchboard.protocol import Protocol
+from switchboard.protocol import MCP_WAIT_SLICE_S, Protocol
 from switchboard.schema import obj, string
 
 from .conftest import change_policy
@@ -344,6 +344,12 @@ async def test_create_invalid_kind_arguments(asks, kind, extra):
     assert not writes(asks[2])
 
 
+async def test_wrong_kind_names_each_unexpected_field(asks):
+    result = await create(asks, "plan", steps=STEPS, yes_label="Approve", no_label="Decline")
+    assert result["error"]["message"] == "kind=plan does not accept no_label, yes_label"
+    assert not writes(asks[2])
+
+
 @pytest.mark.parametrize(
     "field,limit,remainder",
     [("prompt", 120, "detail"), ("detail", 400, "the card body")],
@@ -378,6 +384,32 @@ async def test_ask_rejects_multiple_sentences(asks, prompt):
         "prompt must be one sentence or question; rewrite it shorter; put the rest in detail"
     )
     assert not asks[2]
+
+
+@pytest.mark.parametrize("detail", [None, "PID 3015."])
+async def test_ask_moves_context_after_the_question_into_detail(asks, detail):
+    result = await call(
+        asks,
+        "ask",
+        card="project#1",
+        kind="confirm",
+        prompt="Restart Xcode? It hung on Dec 15.",
+        **({"detail": detail} if detail else {}),
+    )
+    assert result["ask"]["prompt"] == "Restart Xcode?"
+    assert result["ask"]["detail"] == " ".join(filter(None, ["It hung on Dec 15.", detail]))
+
+
+async def test_ask_keeps_refusing_when_moved_context_would_not_fit(asks):
+    result = await call(
+        asks,
+        "ask",
+        card="project#1",
+        kind="confirm",
+        prompt="Restart Xcode? It hung on Dec 15.",
+        detail="x" * 395,
+    )
+    assert "one sentence or question" in result["error"]["message"]
 
 
 @pytest.mark.parametrize("prompt", ["Install v2.1 for Dr. Lee?", "続けますか？！"])
@@ -641,7 +673,7 @@ async def test_unknown_ask(asks, name):
 
 
 @pytest.mark.parametrize(
-    "mode", ["immediate", "answered", "withdrawn", "timeout", "zero", "default"]
+    "mode", ["immediate", "answered", "withdrawn", "timeout", "zero", "default", "clamped"]
 )
 async def test_wait_without_sleep_or_gitea(asks, mode):
     core, _, calls = asks
@@ -662,21 +694,48 @@ async def test_wait_without_sleep_or_gitea(asks, mode):
             calls.clear()  # Only the separate answering/withdrawing turn calls Gitea.
 
     core.board = Board(core, clock=lambda: now[0], sleep=sleep)
-    timeout = 0 if mode == "zero" else 5
+    timeout = {"zero": 0, "clamped": 280}.get(mode, 5)
     args = {} if mode == "default" else {"timeout_s": timeout}
     result = await call(asks, "ask_wait", ask_id=ask_id, **args)
-    assert result["timed_out"] == (mode in {"timeout", "zero", "default"})
+    assert result["timed_out"] == (mode in {"timeout", "zero", "default", "clamped"})
     expected = {
         "immediate": 0,
         "answered": 2,
         "withdrawn": 2,
         "timeout": 5,
         "zero": 0,
-        "default": 120,
+        "default": MCP_WAIT_SLICE_S,
+        "clamped": MCP_WAIT_SLICE_S,
     }[mode]
     assert result["waited_s"] == expected and sum(sleeps) == expected and not calls
     assert all(0 < s <= 2 for s in sleeps)
-    assert core.registry.capabilities["board_ask_wait"].timeout_s == 300
+    assert core.registry.capabilities["board_ask_wait"].timeout_s < 60
+    if result["timed_out"]:
+        retry_s = 5 if mode == "timeout" else MCP_WAIT_SLICE_S
+        assert result["retry"] == {"ask_id": ask_id, "timeout_s": retry_s}
+        await owner(asks, ask_id, {"choice": ["yes"]})
+        retried = await call(asks, "ask_wait", **result["retry"])
+        assert not retried["timed_out"] and retried["retry"] is None
+    else:
+        assert result["retry"] is None
+
+
+async def test_wait_budget_includes_slow_root_refresh(asks, monkeypatch):
+    core, _, calls = asks
+    ask_id = (await create(asks))["ask"]["id"]
+    calls.clear()
+    refresh_cancelled = asyncio.Event()
+
+    async def stalled_refresh(_):
+        try:
+            await asyncio.Future()
+        finally:
+            refresh_cancelled.set()
+
+    monkeypatch.setattr(core.root_actions, "refresh", stalled_refresh)
+    result = await asyncio.wait_for(call(asks, "ask_wait", ask_id=ask_id, timeout_s=1), 3)
+    assert result["timed_out"] and result["retry"] == {"ask_id": ask_id, "timeout_s": 1}
+    assert refresh_cancelled.is_set() and not calls
 
 
 async def test_card_and_list_order_limits_recent_window(asks):
@@ -900,6 +959,24 @@ def test_session_brief_hides_answers_an_agent_already_acted_on():
     assert "Go ahead?" not in FORMATTER["format_board"](data)
     card.update(last_actor="cortex")
     assert "Go ahead?" in FORMATTER["format_board"](data)
+
+
+@pytest.mark.parametrize(
+    ("result", "shown"), [("applied", False), ("running", False), (None, False), ("failed", True)]
+)
+def test_session_brief_shows_an_action_answer_only_when_it_failed(result, shown):
+    data = board_brief_data()
+    data["answered"] = [
+        {
+            "card": "unique#1",
+            "from": "codex",
+            "answered_by": "cortex",
+            "prompt": "Run it?",
+            "answer_text": "Yes",
+            "action": {"type": "run_as_root", **({"result": result} if result else {})},
+        }
+    ]
+    assert ("Run it?" in FORMATTER["format_board"](data)) is shown
 
 
 async def test_large_forms_fit_advertised_result_budgets(asks):
@@ -1176,7 +1253,7 @@ async def test_plan_optional_only_and_render_cap(asks):
 async def test_evidence_roundtrip_and_sanitizing(asks, kind, extra):
     evidence = [
         {"label": "Tests\npass", "value": "214\x00 of 214"},
-        {"label": "QA", "state": "pending"},
+        {"label": "QA", "value": None, "state": "pending"},
         {"label": "Build", "state": "failed", "value": "Retry"},
     ]
     ask = (await create(asks, kind, evidence=evidence, **extra))["ask"]
@@ -1197,10 +1274,9 @@ async def test_evidence_roundtrip_and_sanitizing(asks, kind, extra):
         [{"label": " "}],
         [{"label": "x" * 101}],
         [{"label": "x", "value": " "}],
-        [{"label": "x", "value": "x" * 41}],
+        [{"label": "x", "value": "x" * 101}],
         [{"label": "x", "state": "unknown"}],
         [{"label": "x", "unknown": True}],
-        [{"label": "x", "value": None}],
         "bad",
     ],
 )
@@ -1209,9 +1285,23 @@ async def test_invalid_evidence(asks, evidence):
     assert result["error"]["code"] == "invalid_arguments" and not asks[2]
 
 
+async def test_advertised_evidence_limits_and_oversize_error(asks):
+    evidence = (
+        asks[0].registry.capabilities["board_ask"].tool()["inputSchema"]["properties"]["evidence"]
+    )
+    assert evidence["maxItems"] == 8
+    assert evidence["items"]["properties"]["value"]["maxLength"] == 100
+    rows = [{"label": "Checks"}, {"label": "QA"}, {"label": "Build", "value": "é" * 134}]
+    result = await create(asks, evidence=rows)
+    message = result["error"]["message"]
+    assert "evidence" in message and ".value" in message
+    assert "134 characters, limit 100" in message
+    assert not writes(asks[2])
+
+
 async def test_evidence_empty_and_eight_lines(asks):
     assert (await create(asks, evidence=[]))["ask"]["evidence"] == []
-    rows = [{"label": "x" * 100, "value": "y" * 40, "state": "done"}] * 8
+    rows = [{"label": "x" * 100, "value": "y" * 100, "state": "done"}] * 8
     assert (await create(asks, evidence=rows))["ask"]["evidence"] == rows
 
 
@@ -1246,6 +1336,11 @@ async def test_invalid_pictures(asks, picture, tmp_path, case, source):
     if case == "off":
         asks[0].config.board = validate_board({})
     elif case in {"outside", "sibling", "symlink"}:
+        second_root = tmp_path / "additional previews"
+        second_root.mkdir()
+        asks[0].config.board = validate_board(
+            {"ask_media_roots": [str(picture.parent), str(second_root)]}
+        )
         outside_dir = tmp_path / "pictures-other"
         outside_dir.mkdir()
         outside = outside_dir / "preview.png"
@@ -1271,6 +1366,14 @@ async def test_invalid_pictures(asks, picture, tmp_path, case, source):
     else:
         result = await create(asks, pictures=[{"image": options[0]["image"]}])
     assert result["error"]["code"] == "invalid_arguments" and not asks[2]
+    message = result["error"]["message"]
+    if case == "off":
+        assert "No picture directories are configured" in message
+        assert str(picture.parent.resolve()) not in message
+    if case in {"outside", "sibling", "symlink"}:
+        assert str(picture.parent.resolve()) in message
+        assert str(second_root.resolve()) in message
+        assert str(outside_dir.resolve()) not in message
     assert "PRIVATE_FILE_CONTENTS" not in json.dumps(result)
     assert not (asks[0].config.state_dir / "ask-media").exists()
 
@@ -1349,6 +1452,43 @@ async def test_eight_option_pictures_and_four_ask_pictures(asks, picture):
             cap.input_schema,
         )
     assert (await create(asks, "choice", options=options))["error"]["code"] == "invalid_arguments"
+
+
+async def test_choice_with_pictures_and_mixed_evidence_matches_mcp_output(asks, picture):
+    core, _, calls = asks
+    arguments = {
+        "card": "project#1",
+        "kind": "choice",
+        "prompt": "Which option?",
+        "options": [{**option, "image": str(picture)} for option in OPTIONS],
+        "pictures": [{"image": str(picture)}, {"image": str(picture), "caption": "Preview"}],
+        "evidence": [
+            {"label": "Check 1", "value": "Pass"},
+            {"label": "Check 2", "value": "Pass"},
+            {"label": "Check 3", "value": "Pass"},
+            {"label": "Check 4", "state": "pending"},
+            {"label": "Check 5", "state": "pending", "value": None},
+        ],
+    }
+    schema = core.registry.capabilities["board_ask"].tool()
+    jsonschema.validate(arguments, schema["inputSchema"])
+    reply = await Protocol(core).handle(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "board_ask", "arguments": arguments},
+        },
+        "codex",
+    )
+    assert not reply["result"]["isError"]
+    result = reply["result"]["structuredContent"]
+    jsonschema.validate(result, core.registry.capabilities["board_ask"].advertised_output_schema())
+    ask = result["ask"]
+    assert ask["handover"] is None and not ask["evidence"][-1]["value"]
+    assert [p["id"] for p in ask["pictures"]] == ["pic1", "pic2"]
+    assert core.board.ask_row(ask["id"])["state"] == "open"
+    assert sum(path.endswith("/comments") for _, path, _, _ in writes(calls)) == 1
 
 
 @pytest.mark.parametrize(
@@ -2089,3 +2229,111 @@ async def test_activate_house_model(routine_asks, tap):
         activated = await core.call("codex", "routines_activate", hint)
         assert activated["status"] == "approved", activated
     assert core.routines.house.model["variables"]["guest"]["type"] == "switch"
+
+
+def add_answered(core, n, at, *, action=None, choice="yes", kind="confirm", **spec):
+    spec = {"prompt": f"Request {n}", "detail": None, **spec}
+    if action is not None:
+        spec["action"] = {"type": "run_as_root", "summary": "PRIVATE summary", **action}
+    answer = {"provided": True} if kind == "secret" else {"choice": [choice], "note": "PRIVATE"}
+    with core.storage.db as db:
+        db.execute(
+            "INSERT INTO board_asks VALUES (?, 1001, 'project#1', 'codex', ?, "
+            "?, 'answered', 'Ideas', ?, ?, 'cortex', ?)",
+            (f"ask_{n:016x}", kind, json.dumps(spec), at, at, json.dumps(answer)),
+        )
+
+
+async def test_answers_counts_local_days_and_names_signed_requests(asks, host_zone, monkeypatch):
+    core, _, calls = asks
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 11, 3, 1, tzinfo=UTC).astimezone(tz)  # Nov 2, 8 pm in New York
+
+    monkeypatch.setattr("switchboard.board.datetime", Clock)
+    # Daylight saving ends on Nov 1; both midnights below are local ones.
+    add_answered(core, 1, "2026-10-31T03:59:59+00:00")  # Oct 30, before a three-day window
+    add_answered(core, 2, "2026-10-31T04:00:00+00:00")  # Oct 31, 00:00
+    add_answered(core, 3, "2026-11-02T04:59:59.123456+00:00", action={"result": "running"})
+    add_answered(core, 4, "2026-11-02T05:00:00+00:00", action={}, choice="no")
+    add_answered(
+        core,
+        5,
+        "2026-11-02T06:00:00+00:00",
+        action={"result": "failed", "output": "PRIVATE output", "steps": [["PRIVATE"]]},
+        prompt="Approve this root request?",
+        detail="**Restart** the disk daemon.\nIts password=hunter2 is wrong, " + "and so on " * 20,
+    )
+    add_answered(
+        core,
+        6,
+        "2026-11-02T07:00:00+00:00",
+        kind="secret",
+        prompt="PRIVATE secret prompt",
+        handover={"label": "PRIVATE"},
+    )
+    add_answered(core, 7, "2026-11-09T07:00:00+00:00")  # Dated after today by a clock step.
+    result = await call(asks, "answers", days=3)
+    assert result["days"] == [
+        {"date": "2026-10-31", "answers": 1, "signed": 0},
+        {"date": "2026-11-01", "answers": 1, "signed": 1},
+        {"date": "2026-11-02", "answers": 3, "signed": 2},
+    ]
+    assert (result["total"], result["total_signed"]) == (5, 3)
+    assert [(r["title"][:20], r["result"]) for r in result["signed"]] == [
+        ("Restart the disk dae", "failed"),
+        ("Request 4", "declined"),
+        ("Request 3", "pending"),
+    ]
+    assert result["signed"][2] == {
+        "ask_id": "ask_" + "3".zfill(16),
+        "card": "project#1",
+        "title": "Request 3",
+        "asked_by": "codex",
+        "answered": "2026-11-02T04:59:59+00:00",
+        "result": "pending",
+    }
+    assert len(result["signed"][0]["title"]) <= 80 and result["signed"][0]["title"][-1] == "…"
+    assert "PRIVATE" not in json.dumps(result) and "hunter2" not in json.dumps(result)
+    assert not calls and result["source"] == "switchboard"
+
+
+async def test_answers_defaults_bounds_and_scope(asks):
+    core = asks[0]
+    empty = await call(asks, "answers")
+    assert len(empty["days"]) == 30 and empty["total"] == 0 and empty["signed"] == []
+    for n in range(12):
+        stamp = (datetime.now(UTC) - timedelta(days=1, minutes=-n)).isoformat()
+        add_answered(core, n, stamp, action={"result": "applied"})
+    result = await call(asks, "answers", days=90)
+    assert len(result["days"]) == 90 and result["total_signed"] == 12
+    assert [r["title"] for r in result["signed"]] == [f"Request {n}" for n in range(11, 1, -1)]
+    for days in (0, 91):
+        assert (await call(asks, "answers", days=days))["error"]["code"] == "invalid_arguments"
+    denied = await core.call("agy", "board_answers", {})
+    assert denied["error"]["code"] == "scope_denied"
+
+
+@pytest.mark.parametrize("listed", [False, True])
+async def test_ask_follows_a_renamed_repo(asks, listed):
+    core, state, _ = asks
+    first, second = (await create(asks))["ask"], (await create(asks))["ask"]
+    state["issues"][1]["repository"].update(name="renamed", full_name="example/renamed")
+    denied = await call(asks, "ask_withdraw", ask_id=first["id"])
+    assert denied["error"]["code"] == "resource_denied"  # The new name is not allowlisted yet.
+    assert core.board.ask_row(first["id"])["state"] == "open"
+    change_policy(
+        core.config, lambda p: p["allowlists"]["git"]["write_repos"].append("example/renamed")
+    )
+    if listed:
+        listing = await call(asks, "list")
+        cards = [
+            ask["card"] for c in listing["columns"] for k in c["cards"] for ask in k["open_asks"]
+        ]
+        assert cards == ["renamed#1"] * 2
+    withdrawn = await call(asks, "ask_withdraw", ask_id=first["id"])
+    assert withdrawn["ask"]["state"] == "withdrawn" and withdrawn["ask"]["card"] == "renamed#1"
+    answered = await owner(asks, second["id"], {"choice": ["yes"]})
+    assert answered["ask"]["state"] == "answered" and answered["card"] == "renamed#1"

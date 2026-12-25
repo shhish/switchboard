@@ -15,7 +15,7 @@ concurrency:
 jobs:
   validate:
     runs-on: mac-mini-ci
-    timeout-minutes: 25
+    timeout-minutes: 50
     steps:
       - uses: https://gitea.com/actions/checkout@v4
 
@@ -28,26 +28,77 @@ jobs:
 
       - name: Install
         run: |
-          /opt/homebrew/bin/python3 -m venv .venv
-          .venv/bin/pip install -q -e '.[dev]'
+          /opt/homebrew/bin/python3 - <<'PY'
+          import hashlib
+          import os
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import tomllib
+          from pathlib import Path
+
+          project_file = Path("pyproject.toml").read_bytes()
+          key = hashlib.sha256(sys.version.encode() + b"\0" + project_file).hexdigest()
+          cache = Path.home() / ".cache" / "switchboard-ci"
+          cache.mkdir(parents=True, exist_ok=True)
+          # This runner executes one job at a time. A canceled job can leave staging behind.
+          for abandoned in cache.glob(".staging-*"):
+              shutil.rmtree(abandoned)
+          venv = cache / f"venv-{key}"
+          if venv.is_dir():
+              print(f"Dependency cache hit: {venv.name}", flush=True)
+          else:
+              print(f"Dependency cache miss: {venv.name}", flush=True)
+              project = tomllib.loads(project_file.decode())["project"]
+              requirements = project["dependencies"] + project["optional-dependencies"]["dev"]
+              with tempfile.TemporaryDirectory(dir=cache, prefix=".staging-") as tmp:
+                  staged = Path(tmp) / "venv"
+                  subprocess.run([sys.executable, "-m", "venv", staged], check=True)
+                  subprocess.run(
+                      [staged / "bin/python", "-m", "pip", "install", "-q", *requirements],
+                      check=True,
+                  )
+                  staged.rename(venv)
+
+          # Keep the current environment and the two most recently used alternatives.
+          venv.touch()
+          older = sorted(
+              (path for path in cache.glob("venv-*") if path != venv and path.is_dir()),
+              key=lambda path: path.stat().st_mtime_ns,
+              reverse=True,
+          )
+          for path in older[2:]:
+              # Retire the cache key atomically before deleting its contents.
+              retired = path.rename(cache / f".staging-evict-{path.name}")
+              shutil.rmtree(retired)
+
+          # Entry point scripts have shebangs pointing to the staging directory after the move.
+          with Path(os.environ["GITHUB_ENV"]).open("a") as env_file:
+              print(f"SWITCHBOARD_CI_PYTHON={venv / 'bin/python'}", file=env_file)
+              print(f"PYTHONPATH={Path.cwd() / 'src'}", file=env_file)
+          PY
 
       - name: Lint
         run: |
-          .venv/bin/ruff check .
-          .venv/bin/ruff format --check .
+          "$SWITCHBOARD_CI_PYTHON" -m ruff check .
+          "$SWITCHBOARD_CI_PYTHON" -m ruff format --check .
+
+      - name: Capacity command smoke check
+        run: |
+          "$SWITCHBOARD_CI_PYTHON" -m pytest -q -p no:cacheprovider \
+            tests/test_ci_workflow.py::test_ci_sim_lease_run_flags_exist_in_real_help
 
       - name: Capability catalog is current
         run: |
-          .venv/bin/sb manifest --markdown > /tmp/switchboard-capabilities-$$.md
-          diff -q docs/CAPABILITIES.md /tmp/switchboard-capabilities-$$.md
-          rm -f /tmp/switchboard-capabilities-$$.md
+          catalog="$(mktemp)"
+          trap 'rm -f "$catalog"' EXIT
+          "$SWITCHBOARD_CI_PYTHON" -m switchboard.cli manifest --markdown > "$catalog"
+          diff -q docs/CAPABILITIES.md "$catalog"
 
       - name: Tests
-        # A self-hosted runner may export SIM_LEASE (a capacity queue command) so
-        # parallel suites wait for room instead of failing timing tests under load.
-        # The Python suite cannot exercise native/ (the Swift helper and its AppleScript),
-        # so a PR that changes nothing else skips it. Any other path, or a base that moved
-        # (its files appear in the diff too), runs the full suite.
+        # The Python suite cannot exercise the Swift helper. Other changes run
+        # it once, using the host capacity queue when available.
         env:
           BASE_REF: ${{ github.base_ref }}
         run: |
@@ -58,4 +109,18 @@ jobs:
             echo "Only native/ changed; the Python suite does not cover it"
             exit 0
           fi
-          ${SIM_LEASE:+"$SIM_LEASE" run --class ci --owner switchboard-ci --} .venv/bin/pytest -q
+          # SIM_LEASE is an executable path. A configured typo must fail the job.
+          lease="${SIM_LEASE:-$HOME/workspace/projects/tools/sim-lease}"
+          test_tmp="$(mktemp -d "${TMPDIR:-/tmp}/switchboard-ci-pytest.XXXXXXXX")"
+          trap 'rm -rf "$test_tmp"' EXIT
+          # Bound batches so slow tests do not leave one worker with a long backlog.
+          set -- "$SWITCHBOARD_CI_PYTHON" -m pytest -q -p no:cacheprovider \
+            --basetemp "$test_tmp" -n 4 --maxschedchunk=24
+          if [ -n "${SIM_LEASE:-}" ] && [ ! -x "$lease" ]; then
+            echo "SIM_LEASE must name an executable file" >&2
+            exit 1
+          elif [ -x "$lease" ]; then
+            "$lease" run --class test --owner switchboard-ci --max-wait 1200 -- "$@"
+          else
+            "$@"
+          fi

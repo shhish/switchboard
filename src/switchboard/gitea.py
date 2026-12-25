@@ -19,6 +19,12 @@ MAX_PAGES = 4
 SLUG = r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}"
 
 
+class GiteaHTTPError(CapabilityError):
+    def __init__(self, status):
+        super().__init__("backend_error", f"gitea: HTTP {status}")
+        self.status = status
+
+
 def validate_settings(settings):
     from .config import validate_url
 
@@ -117,7 +123,7 @@ class Gitea:
                 if response.status == 404:
                     raise CapabilityError("not_found", "Gitea object not found or inaccessible")
                 if not 200 <= response.status < 300:
-                    raise CapabilityError("backend_error", f"gitea: HTTP {response.status}")
+                    raise GiteaHTTPError(response.status)
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(65536):
                     body.extend(chunk)
@@ -135,15 +141,19 @@ class Gitea:
         except (ValueError, UnicodeError, RecursionError):
             raise CapabilityError("backend_invalid", "gitea: invalid JSON response") from None
 
+    async def page(self, path, params, *, key=None):
+        data = await self.request(path, params=params)
+        items = data.get(key) if key and isinstance(data, dict) else None if key else data
+        if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
+            raise CapabilityError("backend_invalid", "gitea: invalid list response")
+        return items
+
     async def pages(self, path, *, params=None, key=None, cap=200):
         """At most four 50-row pages; expose incomplete views rather than guessing."""
         rows = []
         limit = min(PAGE_SIZE, cap)
         for page in range(1, MAX_PAGES + 1):
-            data = await self.request(path, params={**(params or {}), "page": page, "limit": limit})
-            items = data.get(key) if key and isinstance(data, dict) else None if key else data
-            if not isinstance(items, list) or not all(isinstance(row, dict) for row in items):
-                raise CapabilityError("backend_invalid", "gitea: invalid list response")
+            items = await self.page(path, {**(params or {}), "page": page, "limit": limit}, key=key)
             remaining = cap - len(rows)
             rows.extend(items[:remaining])
             if len(items) > remaining:

@@ -29,6 +29,7 @@ CHECKS = obj(
                 "log_dir",
                 "alerts_ntfy",
                 "alerts_email",
+                "alerts_webhook",
                 "alerts",
                 "home_control_token",
                 "gitea_token",
@@ -106,7 +107,7 @@ def register(registry):
         "Requires ops read access. Returns cached non-finance probe status.",
         always_load=True,
         scope="ops:read",
-        timeout_s=35,
+        timeout_s=60,
         output_schema=obj(
             {
                 "status": {"type": "string", "enum": ["ok"]},
@@ -159,8 +160,8 @@ def register(registry):
         "ops_alerts_status",
         "Monitoring and alerts",
         "Service monitoring incidents and alert delivery. Use when checking monitoring "
-        "incidents and alert delivery. Requires ops read access. Returns cycle times, incidents "
-        "and delivery status.",
+        "incidents and alert delivery. Requires ops read access. Returns cycle freshness, "
+        "silenceable probe names, incidents and delivery status.",
         scope="ops:read",
         output_schema=obj(
             {
@@ -186,6 +187,8 @@ def register(registry):
                 ),
                 "monitor_enabled": {"type": "boolean"},
                 "last_cycle_at": {"type": ["number", "null"]},
+                "cycle_stale": {"type": "boolean"},
+                "probes": array(string(80)),
                 "interval_s": {"type": "integer", "minimum": 1},
                 "open_incidents": array(
                     obj(
@@ -221,6 +224,8 @@ def register(registry):
                 "monitor_enabled",
                 "heartbeat",
                 "last_cycle_at",
+                "cycle_stale",
+                "probes",
                 "interval_s",
                 "open_incidents",
                 "channels",

@@ -932,8 +932,10 @@ async def test_brief_project_slug_unknown_domain_and_validation(mem):
     assert "General baseline" in brief
     assert "iPlex service port" in brief
     assert "Transcoder setup" in brief
+    mixed_case = await mem.call("codex", "memory_brief", {"domain": "iPlex"})
+    assert mixed_case["brief"] == brief and mixed_case["known_domains"] == res["known_domains"]
 
     # Invalid characters still rejected
-    for bad_domain in ("iplex!", "UPPERCASE", "with spaces", "-leading", "a" * 41, ""):
+    for bad_domain in ("iplex!", "with spaces", "-leading", "a" * 41, ""):
         bad = await mem.call("codex", "memory_brief", {"domain": bad_domain})
         assert bad["error"]["code"] == "invalid_arguments"

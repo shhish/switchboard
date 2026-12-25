@@ -27,11 +27,12 @@ def register(registry):
         "Owner activity timeline: agent work, owner answers and service incidents. "
         "Use when showing Activity or what happened while away. Requires activity:read; "
         "grant only to owner surfaces because it reveals other agents' work. Returns up to "
-        "200 sanitized events, newest first, from the last 14 days; default 24 hours.",
+        "500 sanitized events, newest first, from the last 14 days; default 24 hours. When they "
+        "don't fit, outages under a minute are left out first.",
         obj(
             {
                 "since": string(80),
-                "limit": {"type": "integer", "minimum": 1, "maximum": 200},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 500},
                 "kinds": {**array(EVENT_PROPERTIES["kind"]), "maxItems": 3},
             }
         ),
@@ -42,7 +43,7 @@ def register(registry):
             {
                 "status": string(),
                 "since": string(80),
-                "events": {**array(EVENT), "maxItems": 200},
+                "events": {**array(EVENT), "maxItems": 500},
                 "truncated": {"type": "boolean"},
             },
             ("status", "since", "events"),

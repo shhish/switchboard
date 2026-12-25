@@ -5,12 +5,14 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import yaml
 
-from switchboard import hostcmd, services
-from switchboard.config import Config, validate_probes, validate_services
+from switchboard import _monitor_probe, host_pressure, hostcmd, services
+from switchboard import config as config_module
+from switchboard.config import Config, allowed_log_path, validate_probes, validate_services
 from switchboard.storage import Storage
 
 from .conftest import change_policy
@@ -20,8 +22,29 @@ GOOD = {"web": {"runtime": {"launchd": "com.example.web"}, "probe": "web", "rest
 
 
 @pytest.fixture
+def log_dir(tmp_path, monkeypatch):
+    # TMPDIR can be the user's Darwin cache directory. Admit only this fixture's directory.
+    monkeypatch.setattr(config_module, "log_roots", lambda: (tmp_path,))
+    return tmp_path
+
+
+@pytest.mark.parametrize("root", ["/tmp", "/private/tmp"])
+def test_macos_log_path_accepts_both_temporary_root_spellings(root):
+    if Path("/tmp").resolve() != Path("/private/tmp"):
+        pytest.skip("macOS /tmp alias")
+    path = Path(root) / "service.log"
+    assert allowed_log_path(path) and allowed_log_path(path, resolve=True)
+
+
+@pytest.fixture
 async def svc(core, monkeypatch):
     monkeypatch.setattr(services, "disks", lambda: [])
+
+    async def worker(name, args, *, timeout_s):
+        assert name == "snapshot-disks" and args is None and 0 < timeout_s < 25
+        return await _monitor_probe.work(name, args)
+
+    monkeypatch.setattr(_monitor_probe, "run", worker)
     monkeypatch.setattr(services.os, "getloadavg", lambda: (0.0, 0.0, 0.0))
     monkeypatch.setattr(services.os, "cpu_count", lambda: 8)
     core.config.probes = PROBES.copy()
@@ -180,6 +203,55 @@ async def test_status_all_runtimes_probe_and_metrics(svc):
     assert core.audit.tail()[-1]["capability"] == "ops_service_status"
 
 
+async def test_docker_status_does_not_wait_for_mac_process_scan(svc):
+    core, _, _ = svc
+    core.config.services["container"] = {"runtime": {"docker": "web"}}
+
+    async def runner(argv):
+        if argv[0] == hostcmd.PS:
+            await asyncio.Event().wait()
+        assert argv == [hostcmd.DOCKER, "inspect", "--format", hostcmd.STATE_FORMAT, "web"]
+        return 0, '{"Running":true,"Pid":43} 0', ""
+
+    core.services.runner = runner
+    result = await asyncio.wait_for(
+        core.call("codex", "ops_service_status", {"service": "container"}), timeout=2
+    )
+    assert result["outcome"] == "ok"
+    assert result["services"][0]["status"] == "running"
+
+
+@pytest.mark.parametrize(
+    ("plex_running", "launchctl_pid", "expected"),
+    [(True, None, 47), (False, None, None), (True, 48, 48)],
+)
+async def test_plex_status_falls_back_to_bundled_server_process(
+    svc, plex_running, launchctl_pid, expected
+):
+    core, calls, replies = svc
+    bundle = "com.plexapp.plexmediaserver"
+    core.config.services = {"plex": {"runtime": {"app": bundle}, "probe": "web"}}
+    core.probes.cached = {"services": [{"name": "web", "status": "up"}]}
+    launch_output = f"{launchctl_pid} 0 application.{bundle}.123" if launchctl_pid else ""
+    replies[(hostcmd.LAUNCHCTL, "list")] = (0, launch_output, "")
+    app = "/Applications/Plex Media Server.app/Contents/MacOS"
+    ps = f"45 0.5 1024 {app}/Plex Media Scanner\n46 0.5 1024 /tmp/Plex Media Server\n"
+    if plex_running:
+        ps += f"47 2.5 2048 {app}/Plex Media Server\n"
+    replies[(hostcmd.PS, "-Axo", "pid,pcpu,rss,comm")] = (0, ps, "")
+
+    result = await core.call("codex", "ops_service_status", {"service": "plex"})
+    row = result["services"][0]
+    assert row["pid"] == expected
+    assert row["running"] is (expected is not None)
+    assert row["status"] == ("running" if expected else "stopped")
+    assert row["probe_status"] == "up"
+    if expected == 47:
+        assert row["rss_mb"] == 2 and row["cpu_percent"] == 2.5
+    assert sum(argv[0] == hostcmd.PS for argv in calls) == 1
+    assert app not in json.dumps(result)
+
+
 @pytest.mark.parametrize(
     "runtime,text",
     [
@@ -222,9 +294,9 @@ async def test_status_failures_are_per_service(svc, kind, failure):
     assert "SECRET" not in json.dumps(row)
 
 
-async def test_logs_tail_filter_source_glob_redaction(svc, tmp_path):
+async def test_logs_tail_filter_source_glob_redaction(svc, log_dir):
     core, _, _ = svc
-    old, new = tmp_path / "old.log", tmp_path / "new.log"
+    old, new = log_dir / "old.log", log_dir / "new.log"
     old.write_text("old\n")
     os.utime(old, (1, 1))
     secrets = [
@@ -240,7 +312,7 @@ async def test_logs_tail_filter_source_glob_redaction(svc, tmp_path):
         "ERROR b64 " + "aZ09_+/-" * 6,
     ]
     new.write_text("noise\n" + "\n".join(secrets) + "\n")
-    core.config.services["web"]["logs"] = [str(old), str(tmp_path / "*.log")]
+    core.config.services["web"]["logs"] = [str(old), str(log_dir / "*.log")]
     result = await core.call(
         "codex",
         "ops_service_logs",
@@ -274,9 +346,9 @@ async def test_logs_tail_filter_source_glob_redaction(svc, tmp_path):
     ] == "not_found"
 
 
-async def test_logs_bounded_tail_missing_and_symlink(svc, tmp_path):
+async def test_logs_bounded_tail_missing_and_symlink(svc, log_dir):
     core, _, _ = svc
-    log = tmp_path / "big.log"
+    log = log_dir / "big.log"
     log.write_bytes(b"do not read this prefix\n" + b"x " * (services.TAIL_LIMIT // 2) + b"\nlast\n")
     core.config.services["web"]["logs"] = [str(log)]
     result = await core.call("codex", "ops_service_logs", {"service": "web", "lines": 1})
@@ -378,6 +450,24 @@ async def test_snapshot_unavailable(svc):
     assert result["pressure"]["level"] is None
     assert result["memory"] == {} and result["top_cpu"] == []
     assert "SECRET" not in json.dumps(result)
+
+
+async def test_snapshot_keeps_host_readings_when_disk_scan_times_out(svc, monkeypatch):
+    core, _, replies = svc
+    replies[(hostcmd.SYSCTL, "-n", "hw.memsize")] = (0, str(1024**3), "")
+    disk_scan = Mock(side_effect=AssertionError("disk scan must run in the worker"))
+    monkeypatch.setattr(services, "disks", disk_scan)
+
+    async def worker(name, args, *, timeout_s):
+        assert name == "snapshot-disks" and args is None and 0 < timeout_s < 25
+        raise TimeoutError("private disk details")
+
+    monkeypatch.setattr(_monitor_probe, "run", worker)
+    result = await core.call("codex", "ops_host_snapshot", {})
+    assert result["outcome"] == "ok"
+    assert result["memory"]["total_mb"] == 1024
+    assert result["disks"] == [] and result["unavailable"] == ["disks"]
+    disk_scan.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -617,6 +707,52 @@ async def test_runner_scrubbed_env_output_cap_timeout_and_cancellation(monkeypat
     assert created[-1].killed
 
 
+async def test_p1_4_host_command_closes_pipes_and_backs_off_until_reaped(monkeypatch):
+    monkeypatch.setattr(hostcmd, "children", _monitor_probe.ChildCleanup())
+    monkeypatch.setattr(_monitor_probe, "REAP_TIMEOUT_S", 0.01)
+    process = SimpleNamespace(
+        returncode=None,
+        kill=Mock(),
+        _transport=Mock(),
+        stdout=asyncio.StreamReader(),
+        stderr=asyncio.StreamReader(),
+    )
+
+    async def stuck():
+        await asyncio.Event().wait()
+
+    process.wait = stuck
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    assert (await hostcmd.run([hostcmd.VM_STAT], timeout_s=0.01))[0] == -1
+    assert (await hostcmd.run([hostcmd.VM_STAT], timeout_s=0.01))[0] == -1
+    spawn.assert_awaited_once()
+    process.kill.assert_called_once()
+    process._transport.close.assert_called_once()
+    process.returncode = -9
+    await hostcmd.run([hostcmd.VM_STAT], timeout_s=0.01)
+    assert spawn.await_count == 2
+
+
+async def test_p2_5_snapshot_governor_timeout_falls_back_to_kernel(svc, monkeypatch, tmp_path):
+    core, _, replies = svc
+    monkeypatch.setattr(host_pressure, "GOVERNOR_FILE", tmp_path / "governor.json")
+    monkeypatch.setattr(host_pressure, "governor", Mock(side_effect=AssertionError("inline read")))
+    disk_worker = _monitor_probe.run
+
+    async def run(name, args, *, timeout_s):
+        if name == "pressure-reading":
+            raise TimeoutError
+        return await disk_worker(name, args, timeout_s=timeout_s)
+
+    worker = AsyncMock(side_effect=run)
+    monkeypatch.setattr(_monitor_probe, "run", worker)
+    replies[(hostcmd.SYSCTL, "-n", host_pressure.KERNEL_PRESSURE)] = (0, "4", "")
+    result = await core.call("codex", "ops_host_snapshot", {})
+    assert result["pressure"]["level"] == "critical", result
+    assert any(call.args[0] == "pressure-reading" for call in worker.await_args_list)
+
+
 def test_disks_only_directories_skip_unreadable(monkeypatch):
     monkeypatch.setattr(
         Path, "iterdir", lambda p: iter([Path("/Volumes/drive"), Path("/Volumes/unreadable")])
@@ -656,9 +792,9 @@ async def test_malformed_docker_does_not_break_other_services(svc, state):
     assert rows["web"]["running"]
 
 
-async def test_literal_filter_and_default_line_limit(svc, tmp_path):
+async def test_literal_filter_and_default_line_limit(svc, log_dir):
     core, _, _ = svc
-    log = tmp_path / "service.log"
+    log = log_dir / "service.log"
     log.write_text("\n".join(f"[{i}] foo.*bar" for i in range(80)) + "\nfoobar\n")
     core.config.services["web"]["logs"] = [str(log)]
     result = await core.call(
@@ -928,3 +1064,131 @@ async def test_service_names_accept_hyphens_case_and_closest_not_found(svc):
         assert "Unknown configured service 'media_apii'" in msg
         assert "closest configured services:" in msg
         assert "media_api" in msg
+
+
+@pytest.fixture
+def healing(svc, monkeypatch):
+    from switchboard import monitor as monitor_module
+    from switchboard.alert_config import alert_settings, monitor_settings
+
+    core, calls, _ = svc
+    core.config.probes = validate_probes(
+        [
+            {"name": "web", "url": "http://127.0.0.1:12345/"},
+            {"name": "other", "url": "http://127.0.0.1:12346/"},
+        ]
+    )
+    core.config.monitor = monitor_settings(
+        {"enabled": True, "auto_restart": {"enabled": True, "client": "codex"}}
+    )
+    core.config.alerts = alert_settings(
+        {"ntfy": {"url_file": str(core.config.config_dir / "unused.url")}}
+    )
+    clock = [10_000.0]
+    monkeypatch.setattr(monitor_module.time, "time", lambda: clock[0])
+    monkeypatch.setattr(services.time, "time", lambda: clock[0])
+
+    async def down(config):
+        return {"name": config["name"], "status": "down"}
+
+    core.probes.probe = down
+
+    async def tick(status="down", host="up"):
+        core.monitor.process(
+            [{"name": "web", "status": status}, {"name": "other", "status": host}], clock[0]
+        )
+        core.monitor.schedule_auto_restarts(clock[0])
+        task = getattr(core.monitor, "auto_restart_task", None)
+        if task:
+            await task
+            await asyncio.sleep(0)
+
+    return core, calls, clock, tick
+
+
+KICK = [hostcmd.LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/com.example.web"]
+
+
+async def test_confirmed_outage_restarts_spaced_and_bounded(healing):
+    core, calls, clock, tick = healing
+    await tick()  # One failure is not a confirmed outage.
+    assert calls == []
+    await tick()
+    assert calls == [KICK]
+    audit = core.storage.db.execute(
+        "SELECT client FROM audit_log WHERE capability='ops_service_restart'"
+    ).fetchall()
+    assert [row[0] for row in audit] == ["codex"]
+    for step in (60, 600, 1200, 2400, 3600, 4800):
+        clock[0] += step
+        core.monitor.unsilence("web")  # The restart's own silence covers ten minutes.
+        await tick()
+    assert calls == [KICK] * 3  # Spaced at least 15 minutes, three per incident.
+    clock[0] += 60
+    await tick("up")
+    clock[0] += 60
+    await tick()
+    await tick()
+    assert calls == [KICK] * 4  # A new outage starts a fresh budget.
+
+
+async def test_auto_restart_skips_silence_host_outage_and_default(healing):
+    core, calls, clock, tick = healing
+    core.monitor.silence("web", 60, "planned upgrade", "codex")
+    await tick()
+    await tick()
+    assert calls == []
+    core.monitor.unsilence("web")
+    clock[0] += 60
+    await tick(host="down")
+    await tick(host="down")
+    assert calls == []  # Everything failing is the Mac, not one service.
+    from switchboard.alert_config import monitor_settings
+
+    core.config.monitor = monitor_settings({"enabled": True})
+    await tick()
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    "auto",
+    [{"enabled": True}, {"enabled": "yes", "client": "codex"}, {"client": "owner"}, {"x": 1}],
+)
+def test_invalid_auto_restart_settings(auto):
+    from switchboard.alert_config import monitor_settings
+
+    with pytest.raises(ValueError):
+        monitor_settings({"auto_restart": auto})
+
+
+async def test_hung_launchagent_slow_exit_still_tracks_recovery(svc):
+    core, _, replies = svc
+    # kickstart -k outlived its timeout (-1): launchd is still killing the hung process.
+    replies[(hostcmd.LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/com.example.web")] = (
+        -1,
+        "",
+        "",
+    )
+    states = iter(["down", "down", "up"])
+
+    async def probe(config):
+        return {"name": config["name"], "status": next(states)}
+
+    core.probes.probe = probe
+    result = await core.call("codex", "ops_service_restart", {"service": "web", "reason": "hung"})
+    assert result["outcome"] == "accepted"
+    await core.jobs.tasks[result["job_id"]]
+    assert core.jobs.get(result["job_id"], "codex")["result"] == {
+        "service": "web",
+        "recovered": True,
+    }
+    # A real launchctl failure (non-zero exit) still reports an error.
+    with core.storage.db:
+        core.storage.db.execute("UPDATE service_restarts SET restarted_at=restarted_at-601")
+    replies[(hostcmd.LAUNCHCTL, "kickstart", "-k", f"gui/{os.getuid()}/com.example.web")] = (
+        3,
+        "",
+        "",
+    )
+    failed = await core.call("codex", "ops_service_restart", {"service": "web", "reason": "x"})
+    assert failed["outcome"] == "unavailable"

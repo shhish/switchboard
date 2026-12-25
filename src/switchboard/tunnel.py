@@ -122,6 +122,9 @@ def edit(text, hostname, port=None):
     return updated
 
 
+PUBLIC_PROBE_PATH = "/.well-known/oauth-authorization-server"
+
+
 def probe_path(pattern):
     """The literal prefix of an ingress path regex (``^/api/`` -> ``/api/``), else ``/``."""
     if not isinstance(pattern, str) or len(pattern) > 200:
@@ -216,12 +219,15 @@ class Tunnel:
         elif count != 1:
             raise CapabilityError("tunnel_route_missing", "Route must exist exactly once")
 
-    async def probe(self, session, url, timeout_s):
+    async def probe(self, session, url, timeout_s, headers=None):
         async with self.probe_limit:
             started = time.monotonic()
             try:
                 async with session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=timeout_s), allow_redirects=False
+                    url,
+                    timeout=aiohttp.ClientTimeout(total=timeout_s),
+                    allow_redirects=False,
+                    headers=headers,
                 ) as response:
                     return {
                         "status": response.status,
@@ -239,9 +245,15 @@ class Tunnel:
         hostname = rule["hostname"]
         path = probe_path(rule.get("path"))
         origin = origin_url(rule["service"])
+        headers = None
+        public_listener = self.core.config.public
+        if public_listener["enabled"] and hostname == public_listener.get("hostname"):
+            # Switchboard's own OAuth door answers only its public Host (421 otherwise)
+            # and has nothing at "/": probe its discovery document as the edge sends it.
+            path, headers = PUBLIC_PROBE_PATH, {"Host": hostname}
         empty = {"status": None, "latency_ms": None, "error": "unsupported"}
         local, public = await asyncio.gather(
-            self.probe(session, origin.rstrip("/") + path, 5)
+            self.probe(session, origin.rstrip("/") + path, 5, headers)
             if origin
             else asyncio.sleep(0, result=dict(empty)),
             self.probe(session, "https://" + hostname + path, 8)

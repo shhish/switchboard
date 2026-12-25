@@ -68,3 +68,36 @@ async def test_real_job_task_success_failure_and_cancel(core):
     core.jobs.cancel(handle["job_id"], "dot")
     await asyncio.gather(task, return_exceptions=True)
     assert core.jobs.get(handle["job_id"], "dot")["status"] == "cancelled"
+
+
+def test_resumable_job_is_kept_for_its_owner(tmp_path):
+    storage = Storage(tmp_path / "state")
+    jobs = Jobs(storage)
+    fresh = jobs.create("test.work", "dot")["job_id"]
+    stale = jobs.create("test.work", "dot")["job_id"]
+    for job_id in (fresh, stale):
+        jobs.update(job_id, "running", result={"resume": {"number": 1}})
+    assert jobs.get(fresh, "dot")["result"] is None  # resume arguments are internal
+    with storage.db:
+        storage.db.execute("UPDATE jobs SET created_at=created_at-10800 WHERE id=?", (stale,))
+    storage.close()
+    storage = Storage(tmp_path / "state")
+    try:
+        restored = Jobs(storage)
+        assert restored.interrupted == [(fresh, "test_work", "dot", {"number": 1})]
+        assert restored.get(fresh, "dot")["status"] == "running"
+        assert restored.get(stale, "dot")["result"] == {"reason": "service restarted"}
+    finally:
+        storage.close()
+
+
+async def test_close_leaves_only_resumable_jobs_running(core):
+    async def forever(job_id):
+        await asyncio.Event().wait()
+
+    keep = core.jobs.submit("test.work", "dot", forever, resume={"number": 1})["job_id"]
+    drop = core.jobs.submit("test.work", "dot", forever)["job_id"]
+    await asyncio.sleep(0)
+    await core.jobs.close()
+    assert core.jobs.get(keep, "dot")["status"] == "running"
+    assert core.jobs.get(drop, "dot")["status"] == "cancelled"

@@ -1,6 +1,7 @@
 """Regressions for the house variables and events review."""
 
 import asyncio
+import json
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
 
@@ -604,8 +605,9 @@ steps: [{{home.set: {{device: Kitchen/Main light, on: true}}}}]
     assert (await variable(core, OCCUPANCY))["value"] == "occupied"
     await until(lambda: not core.routines.tasks)
 
-    assert await occupancy_runs(core, "test.any_change") == []
-    assert await occupancy_runs(core, "test.to_occupied") == []
+    # Somebody walked in after the outage: that is an arrival, not a restart.
+    assert len(await occupancy_runs(core, "test.any_change")) == 1
+    assert len(await occupancy_runs(core, "test.to_occupied")) == 1
     assert len(await occupancy_runs(core, "test.entered_unknown")) == 1
     assert len(await occupancy_runs(core, "test.left_unknown")) == 1
     history = await core.call("claude", "home_variable_history", {"name": OCCUPANCY, "limit": 2})
@@ -621,6 +623,34 @@ steps: [{{home.set: {{device: Kitchen/Main light, on: true}}}}]
         ("unknown", "occupied"),
         ("empty", "unknown"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("before", "gap", "after", "expected"),
+    [
+        ("empty", 60, "occupied", "empty"),
+        ("empty", 50_000, "occupied", "empty"),
+        ("empty", 60, "empty", "unknown"),
+        ("occupied", 60, "empty", "occupied"),
+        ("occupied", 60, "occupied", "unknown"),
+        ("occupied", 50_000, "occupied", "empty"),
+        (None, 60, "occupied", "unknown"),
+    ],
+)
+async def test_an_outage_is_bridged_not_acted_on(house, before, gap, after, expected):
+    core, _, clock = house
+    await activate_model(core, reconnect_model(False))
+    eng = core.routines
+    definition, now = eng.house.definition(OCCUPANCY), clock()
+    with eng.house.store.db as db:
+        db.execute("DELETE FROM house_history WHERE name=?", (OCCUPANCY,))
+        if before:
+            db.execute(
+                "INSERT INTO house_history (name, at, record) VALUES (?, ?, ?)",
+                (OCCUPANCY, now - gap, json.dumps({"from": before, "to": "unknown"})),
+            )
+    event = {"name": OCCUPANCY, "old": "unknown", "new": after, "at": now}
+    assert eng.bridge_gap(definition, event) == expected
 
 
 async def test_reachable_sensors_without_fresh_readings_keep_last_value(house):

@@ -13,10 +13,12 @@ from . import (
     console,
     context,
     dns,
+    duet,
     elevate,
     feedback,
     git,
     home,
+    home_interruptions,
     home_issues,
     home_learning,
     house,
@@ -33,6 +35,7 @@ from . import (
     services,
     storage,
     tasks,
+    vacuum,
     watch,
     weather,
 )
@@ -53,10 +56,12 @@ def build_registry():
     notes.register(registry)
     music.register(registry)
     console.register(registry)
+    vacuum.register(registry)
     dns.register(registry)
     routines.register(registry)
     house.register(registry)
     home_issues.register(registry)
+    home_interruptions.register(registry)
     home_learning.register(registry)
     audit.register(registry)
     activity.register(registry)
@@ -66,4 +71,5 @@ def build_registry():
     agents.register(registry)
     elevate.register(registry)
     memory.register(registry)
+    duet.register(registry)
     return registry

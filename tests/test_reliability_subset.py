@@ -211,7 +211,11 @@ steps: [{state.set: {state: Home Presence, on: true}}]
     assert engine.store.runs("test.returned")[0]["trigger"]["event"] == "returned"
 
 
-async def test_tagged_report_before_receipt_leaves_no_pending_match(house, monkeypatch):
+@pytest.mark.parametrize(
+    ("origin", "actor"),
+    [("write", "routine:test.power"), ("notification", "outside")],
+)
+async def test_only_an_observation_settles_a_pending_write(house, monkeypatch, origin, actor):
     core, relay, clock = house
     engine = core.routines
     request = core.backends.request
@@ -225,7 +229,7 @@ async def test_tagged_report_before_receipt_leaves_no_pending_match(house, monke
                 "sink-on",
                 True,
                 via="homerelay",
-                origin="write",
+                origin=origin,
                 cause=relay.writes[-1][3],
             )
         return reply
@@ -241,7 +245,7 @@ async def test_tagged_report_before_receipt_leaves_no_pending_match(house, monke
     clock.advance(25)
     await observe(core, relay, "sink-on", True, via="outside", origin="poll")
     row = (await journal(core, kinds=["device"]))["entries"][0]
-    assert row["actor"] == "outside"
+    assert row["actor"] == actor
 
 
 @pytest.mark.parametrize("delay", [60, 61])
@@ -731,6 +735,46 @@ async def test_live_routines_parse_and_plan(house, plan_sources):
     assert not relay.writes
 
 
+async def test_live_house_yaml_parses_and_plans(house, live_config, monkeypatch, record_property):
+    snapshot = os.environ.get("SWITCHBOARD_LIVE_HOME_SNAPSHOT")
+    if not snapshot:
+        pytest.skip("Set SWITCHBOARD_LIVE_HOME_SNAPSHOT to a local HomeRelay inventory capture")
+    inventory = json.loads(await asyncio.to_thread(Path(snapshot).read_text))
+    core, relay, _ = house
+    engine = core.routines
+
+    async def home_inventory(backend, path, **kwargs):
+        assert backend == "home"
+        return inventory[path]
+
+    monkeypatch.setattr(core.backends, "get", home_inventory)
+    engine.index.load(
+        inventory["/accessories"] + engine.index.state_rows(inventory["/states"]),
+        rooms=inventory["/rooms"],
+    )
+    engine.scenes = inventory["/scenes"]
+    model_source = (live_config / "house.model.yaml").read_text()
+    model_result = await core.call("claude", "home_model_plan", {"yaml": model_source})
+    assert model_result["status"] == "ok", (
+        model_result["error"]["code"] if "error" in model_result else model_result["status"]
+    )
+    monkeypatch.setattr(engine.house, "model", parse_model(model_source))
+
+    routines = sorted((live_config / "routines").glob("*.yaml"))
+    assert routines
+    plans = []
+    for path in routines:
+        source = path.read_text()
+        result = await core.call("claude", "routines_plan", {"yaml": source})
+        assert result["status"] == "ok", (
+            result["error"]["code"] if "error" in result else result["status"]
+        )
+        plans.append({"definition": parse(source), "plan": result["plan"]})
+    record_property("plan_digest", plan_digest({"model": model_result["plan"], "routines": plans}))
+    record_property("routine_count", len(plans))
+    assert not relay.writes
+
+
 async def test_tv_back_lamp_brightness_does_not_hide_a_manual_return(house):
     core, relay, clock = house
     engine = core.routines
@@ -916,7 +960,7 @@ def test_person_yield_is_not_a_scene_failure():
     failures (unreachable or failing writes) mark a scene partial."""
     from switchboard.routines.scene_engine import SceneTransition
 
-    t = SceneTransition(rooms={"Hall"})
+    t = SceneTransition(rooms={"Hall"}, devices={"a", "b"})
     t.applied.update({"a", "b"})
     t.yielded.add("b")
     assert not t.interrupted

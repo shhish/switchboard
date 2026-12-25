@@ -1,6 +1,7 @@
 import asyncio
 import json
 import ssl
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,40 @@ from switchboard.policy import Policy
 
 from .conftest import bearer, running_app
 from .net_helpers import ip
+
+
+async def test_p1_5_queued_lan_probes_get_their_own_deadline(core, monkeypatch):
+    checks = core.probes
+    checks.lan_limit = asyncio.Semaphore(1)
+    await checks.lan_limit.acquire()
+    core.config.backends["eventkit"]["enabled"] = True
+    queued = asyncio.Event()
+    native_timeout = asyncio.timeout
+
+    @asynccontextmanager
+    async def timeout_after_admission(delay):
+        assert queued.is_set(), "The deadline started before the LAN slot was available"
+        async with native_timeout(delay):
+            yield
+
+    async def worker(name, args, *, timeout_s):
+        assert name == "lan" and queued.is_set() and timeout_s == 6
+        return {"http_status": 200, "latency_ms": 1}
+
+    monkeypatch.setattr(probes._monitor_probe, "run", worker)
+    with monkeypatch.context() as patch:
+        patch.setattr(asyncio, "timeout", timeout_after_admission)
+        tasks = [
+            asyncio.create_task(
+                checks.bounded_probe({"name": f"lan{i}", "url": "http://172.20.0.2/"})
+            )
+            for i in range(9)
+        ]
+        await asyncio.sleep(0)
+        assert all(not task.done() for task in tasks)
+        queued.set()
+        checks.lan_limit.release()
+        assert [row["status"] for row in await asyncio.gather(*tasks)] == ["up"] * 9
 
 
 async def test_health_status_shape_and_redaction(core):
@@ -76,6 +111,33 @@ async def test_health_status_shape_and_redaction(core):
     assert url not in json.dumps(result)
     assert "PRIVATE" not in json.dumps(result)
     assert core.registry.capabilities["ops_health"].service == "switchboard"
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "reason"),
+    [(RuntimeError("PRIVATE"), "degraded", "probe failed"), (TimeoutError(), "down", "timeout")],
+)
+async def test_probe_failure_is_isolated_to_one_service(core, monkeypatch, error, status, reason):
+    core.config.probes = validate_probes(
+        [
+            {"name": "ok", "url": "http://127.0.0.1/"},
+            {"name": "broken", "url": "http://127.0.0.1/"},
+        ]
+    )
+
+    async def fake(probe):
+        if probe["name"] == "broken":
+            raise error
+        return {"name": "ok", "group": "", "status": "up", "latency_ms": 1}
+
+    monkeypatch.setattr(core.probes, "probe", fake)
+    result = await core.call("dot", "ops_health", {})
+    assert result["status"] == "ok"
+    assert [(row["name"], row["status"]) for row in result["services"]] == [
+        ("broken", status),
+        ("ok", "up"),
+    ]
+    assert result["services"][0]["reason"] == reason
 
 
 async def test_timeout_is_down(core):
@@ -361,6 +423,7 @@ async def test_cortex_auth_discovery_and_denials(server, config):
             "elevate:pair",
             "board:read",
             "board:answer",
+            "duet:sync",
         ]
     }
     core.policy = policy
@@ -375,6 +438,7 @@ async def test_cortex_auth_discovery_and_denials(server, config):
         "approvals_answer",
         "approvals_pending",
         "board_answer",
+        "board_answers",
         "board_ask_media",
         "board_ask_wait",
         "board_card",
@@ -392,6 +456,14 @@ async def test_cortex_auth_discovery_and_denials(server, config):
         "dns_stats",
         "dns_query_log",
         "dns_rules",
+        "duet_apps",
+        "duet_done_ack",
+        "duet_done_pending",
+        "duet_inbox_ack",
+        "duet_inbox_pending",
+        "duet_mirror_put",
+        "duet_moves_ack",
+        "duet_moves_pending",
     } | {
         name
         for name in core.registry.capabilities
@@ -416,6 +488,7 @@ async def test_cortex_auth_discovery_and_denials(server, config):
             "elevate:pair",
             "board:read",
             "board:answer",
+            "duet:sync",
         ):
             assert (await core.call("cortex", name, {}))["error"]["code"] == "scope_denied"
 

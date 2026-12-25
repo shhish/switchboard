@@ -37,23 +37,3 @@ def rows(data, key, fields):
     ):
         raise CapabilityError("backend_invalid", "eventkit: invalid resource list")
     return [resource(row, fields) for row in values]
-
-
-async def native_read(core, entity, method, args):
-    helper = core.backends.eventkit
-    if not await helper.authorized(entity):
-        return None
-    try:
-        return await helper.call(method, args)
-    except CapabilityError as exc:
-        if exc.code in {"backend_down", "eventkit_unauthorized"}:
-            return None
-        raise
-
-
-def require_unfiltered(args, key):
-    if key in args:
-        raise CapabilityError(
-            "backend_unavailable",
-            "ID filters require the authorized EventKit helper; FrameServer cannot match IDs",
-        )

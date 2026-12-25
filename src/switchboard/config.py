@@ -63,9 +63,13 @@ DEFAULT_BACKENDS = {
             Path.home() / ".config/switchboard/secrets/homerelay-control.token"
         ),
     },
-    "frame": {"url": "http://127.0.0.1:8095"},
     # PS5Upload's engine (loopback, no auth by its design); optional, for a jailbroken PS5.
     "ps5upload": {"url": "http://127.0.0.1:19113", "enabled": False},
+    "roborock": {
+        "url": "http://127.0.0.1:18830",
+        "token_file": str(Path.home() / ".config/switchboard/secrets/roborock-bridge.token"),
+        "enabled": False,
+    },
     "notes": {"enabled": False, "root": None, "exclude": []},
     "things": {"enabled": False},
     "apple_notes": {"enabled": False},
@@ -236,6 +240,10 @@ def allowed_log_path(path, *, resolve=False):
         return False
     if resolve:
         path = path.resolve()
+    elif Path("/tmp").resolve() == Path("/private/tmp") and path.is_relative_to("/private/tmp"):
+        # pytest and macOS APIs often supply the canonical spelling of /tmp.
+        # Open-time validation still resolves and checks the target independently.
+        path = Path("/tmp") / path.relative_to("/private/tmp")
     return any(path.is_relative_to(root.resolve() if resolve else root) for root in log_roots())
 
 

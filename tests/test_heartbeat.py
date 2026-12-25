@@ -2,11 +2,11 @@
 
 import asyncio
 import json
-import time
 
 import pytest
 import yaml
 
+from switchboard import _monitor_probe
 from switchboard.alert_config import heartbeat_url, monitor_settings
 from switchboard.config import Config
 from switchboard.doctor import diagnose
@@ -94,7 +94,7 @@ async def heartbeat(core, monkeypatch):
 
     class Helper:
         def __init__(self, config, timeout):
-            assert config is core.config and timeout == 4
+            assert config.backends["eventkit"] == core.config.backends["eventkit"] and timeout == 4
 
         async def call(self, method, args):
             # Prove processing committed before the ping.
@@ -110,7 +110,16 @@ async def heartbeat(core, monkeypatch):
         return {"services": []}
 
     monkeypatch.setattr(core.probes, "run", probes)
-    monkeypatch.setattr("switchboard.monitor.EventKit", Helper)
+
+    async def worker(name, args, *, timeout_s):
+        assert name == "heartbeat" and timeout_s == 7
+        try:
+            return await _monitor_probe.work(name, args)
+        except Exception:
+            return None
+
+    monkeypatch.setattr("switchboard.eventkit.EventKit", Helper)
+    monkeypatch.setattr(_monitor_probe, "run", worker)
     return core, path, url, calls, reply
 
 
@@ -121,7 +130,7 @@ async def test_heartbeat_each_completed_cycle_persists_status_and_never_url(hear
     assert len(calls) == 2
     status = await core.call("dot", "ops_alerts_status", {})
     assert status["heartbeat"]["configured"] and status["heartbeat"]["last_ok"]
-    assert time.time() - status["heartbeat"]["last_at"] < 2
+    assert status["heartbeat"]["last_at"] >= status["last_cycle_at"]
     # Doctor's normal EventKit backend probe is separately disabled to keep it fake-only.
     core.config.backends["eventkit"]["enabled"] = False
     doctor = await core.call("dot", "ops_switchboard_status", {})
@@ -232,15 +241,16 @@ async def test_heartbeat_timeout_is_bounded_and_cancellation_propagates(heartbea
             entered.set()
             await asyncio.Event().wait()
 
-    monkeypatch.setattr("switchboard.monitor.EventKit", Hanging)
-    original = asyncio.timeout
+    monkeypatch.setattr("switchboard.eventkit.EventKit", Hanging)
+    original = _monitor_probe.run
     with monkeypatch.context() as context:
 
-        def timeout(seconds):
-            assert seconds == 5
-            return original(0.01)
+        async def timeout(name, args, *, timeout_s):
+            assert timeout_s == 7
+            async with asyncio.timeout(0.05):
+                return await original(name, args, timeout_s=timeout_s)
 
-        context.setattr("switchboard.monitor.asyncio.timeout", timeout)
+        context.setattr(_monitor_probe, "run", timeout)
         await core.monitor.cycle()
     assert core.monitor.status()["heartbeat"]["last_ok"] is False
     task = asyncio.create_task(core.monitor.cycle())
@@ -250,8 +260,10 @@ async def test_heartbeat_timeout_is_bounded_and_cancellation_propagates(heartbea
         await task
 
 
-async def test_heartbeat_doctor_age_and_cli_persistence(heartbeat, monkeypatch):
+@pytest.mark.parametrize("interval", [60, 120])
+async def test_p2_1_heartbeat_doctor_age_and_cli_persistence(heartbeat, monkeypatch, interval):
     core, _, _, _, _ = heartbeat
+    core.config.monitor["interval_s"] = interval
     core.config.backends["eventkit"]["enabled"] = False
     assert (await core.call("dot", "ops_switchboard_status", {}))["checks"]["heartbeat"][
         "status"
@@ -264,11 +276,12 @@ async def test_heartbeat_doctor_age_and_cli_persistence(heartbeat, monkeypatch):
                 ("last_heartbeat_ok", 1),
             ],
         )
-    monkeypatch.setattr("switchboard.doctor.time.time", lambda: 1299)
+    expires = 1000 + 5 * interval
+    monkeypatch.setattr("switchboard.doctor.time.time", lambda: expires - 1)
     doctor = await diagnose(core.config, core.backends, core.policy, core.orb)
     assert doctor["checks"]["heartbeat"]["status"] == "ok"
     assert heartbeat_status(core.config, core.monitor.db)["last_ok"]
-    monkeypatch.setattr("switchboard.doctor.time.time", lambda: 1300)
+    monkeypatch.setattr("switchboard.doctor.time.time", lambda: expires)
     assert (await core.call("dot", "ops_switchboard_status", {}))["checks"]["heartbeat"][
         "status"
     ] == "degraded"

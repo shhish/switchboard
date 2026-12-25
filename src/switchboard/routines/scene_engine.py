@@ -24,6 +24,7 @@ from .scene_model import (
     power,
     scene_char,
     scene_targets,
+    unknown_scene_rooms,
 )
 
 FOLLOW_S = 5 * 60
@@ -64,6 +65,7 @@ def apple_scene(scenes, ref, home, *, single_home):
 @dataclass
 class SceneTransition:
     rooms: set
+    devices: set
     stop: asyncio.Event = field(default_factory=asyncio.Event)
     ended_rooms: dict = field(default_factory=dict)
     skipped_devices: set = field(default_factory=set)
@@ -82,6 +84,7 @@ class ActiveRoom:
     version: dict
     follows: bool
     next_at: float
+    devices: set | None = None
 
 
 class SceneEngine:
@@ -145,11 +148,11 @@ class SceneEngine:
         evaluator = self.engine.evaluator
         return evaluator.elevation() if evaluator.location is not None else None
 
-    def resolve(self, name):
+    def resolve(self, name, *, rooms=None):
         if name not in self.model.get("scenes", {}):
             raise CapabilityError("not_found", "No active engine scene by that name")
         return current_scene(
-            self.model, name, self.index, self.engine.house.values(), self.elevation()
+            self.model, name, self.index, self.engine.house.values(), self.elevation(), rooms=rooms
         )
 
     def sync_state(self, name):
@@ -286,8 +289,8 @@ class SceneEngine:
             values=prior,
         )
 
-    def previous(self, name):
-        row = self.engine.journal.scene_snapshot(name, self.engine.clock() - RESTORE_S)
+    def previous(self, name, targets=None):
+        row = self.engine.journal.scene_snapshot(name, self.engine.clock() - RESTORE_S, targets)
         if row is None:
             raise CapabilityError("not_found", "No scene snapshot from the past seven days")
         return row
@@ -320,51 +323,84 @@ class SceneEngine:
             status=status,
         )
 
-    async def run(self, name, client, ctx, *, toggle=False, undo=False, run=None, version=None):
+    def resolve_run(self, name, rooms, only_on):
+        if rooms is not None and (
+            unknown := unknown_scene_rooms(self.model.get("scenes", {}), name, rooms)
+        ):
+            raise CapabilityError("invalid_scene", f"Scene '{name}' has no room '{unknown[0]}'")
+        scene, variant, actions, _, _, problems = self.resolve(name, rooms=rooms)
+        if problems:
+            raise CapabilityError("invalid_scene", "; ".join(problems))
+        writes = [
+            (action, values)
+            for action in actions
+            if (values := eligible(action, self.index, scene, only_on=only_on))
+        ]
+        return scene, variant, actions, writes
+
+    def matches(self, writes):
+        return bool(writes) and all(
+            self.index.accessories[action.accessory_id]["reachable"]
+            and all(
+                close_enough(key, self.current_value(action, key), value)
+                for key, value in values.items()
+            )
+            for action, values in writes
+        )
+
+    async def run(
+        self,
+        name,
+        client,
+        ctx,
+        *,
+        rooms=None,
+        only_on=False,
+        toggle=False,
+        undo=False,
+        run=None,
+        version=None,
+    ):
         from .engine import StepFailed, Stop
 
+        scoped = rooms is not None or only_on
         self.check_available()
         self.engine.core.policy.require_scope(client, "routines:run")
         self.engine.core.policy.require_scope(client, "home:control")
         if name not in self.model.get("scenes", {}):
             raise CapabilityError("not_found", "No active engine scene by that name")
-        if self.transition is not None:
+        author = version or self.writer(name, client, interactive=True)
+        if (transition := self.transition) is not None:
             if undo:
                 targets = self.previous(name)["values"].keys() & self.index.accessories.keys()
             else:
-                scene, _, actions, _, _, problems = self.resolve(name)
-                if problems:
-                    raise CapabilityError("invalid_scene", "; ".join(problems))
-                targets = [
-                    action.accessory_id for action in actions if eligible(action, self.index, scene)
-                ]
-            self.require_targets(version or self.writer(name, client, interactive=True), targets)
-            self.transition.stop.set()
+                _, _, _, writes = self.resolve_run(name, rooms, only_on)
+                targets = {action.accessory_id for action, _ in writes}
+                if scoped and toggle and self.matches(writes):
+                    targets &= self.previous(name, targets)["values"].keys()
+            self.require_targets(author, targets)
+            if scoped or undo:
+                # Disjoint fades can finish while the new run waits for the lock.
+                transition.skipped_devices.update(
+                    targets & (transition.devices - transition.applied)
+                )
+                if transition.devices <= transition.skipped_devices:
+                    transition.stop.set()
+            else:
+                transition.stop.set()
         async with self.lock:
             self.check_available()
             self.engine.expire_house()
-            scene, variant, actions, _, _, problems = self.resolve(name)
-            if problems and not undo:
-                raise CapabilityError("invalid_scene", "; ".join(problems))
             self.engine.core.policy.require_scope(client, "routines:run")
             routine = version["routine"] if version else None
-            author = version or self.writer(name, client, interactive=True)
             actor = f"routine:{routine}" if routine else f"app:{client}"
             run = run or {"run_id": ulid(self.engine.clock()), "scene_actor": True}
-            writes = [
-                (action, values)
-                for action in actions
-                if (values := eligible(action, self.index, scene))
-            ]
-            matches = bool(writes) and all(
-                self.index.accessories[action.accessory_id]["reachable"]
-                and all(
-                    close_enough(key, self.current_value(action, key), value)
-                    for key, value in values.items()
-                )
-                for action, values in writes
-            )
-            if undo or (toggle and matches):
+            if undo:
+                _, variant, _, _, _, _ = self.resolve(name)
+                return await self.restore(name, actor, variant, run, author, ctx, routine, "undo")
+            scene, variant, actions, writes = self.resolve_run(name, rooms, only_on)
+            aids = [action.accessory_id for action, _ in writes]
+            if toggle and self.matches(writes):
                 return await self.restore(
                     name,
                     actor,
@@ -373,20 +409,20 @@ class SceneEngine:
                     author,
                     ctx,
                     routine,
-                    "undo" if undo else "toggle_restore",
+                    "toggle_restore",
+                    targets=set(aids) if scoped else None,
                 )
-            aids = [action.accessory_id for action, _ in writes]
             self.require_targets(author, aids)
             snapshot_id = (
                 self.snapshot(name, [action for action, _ in writes], actor, routine)
                 if writes
                 else None
             )
-            rooms = {action.room for action, _ in writes}
+            touched_rooms = {action.room for action, _ in writes}
             for aid in aids:
                 self.manual_until.pop(aid, None)
             # A new run replaces follow ownership as soon as it starts writing.
-            for room in rooms:
+            for room in touched_rooms:
                 self.active.pop(room, None)
             try:
                 transition = await self.apply(writes, scene["fade_s"], run, author, ctx)
@@ -403,11 +439,17 @@ class SceneEngine:
                 )
                 raise
             if not transition.stop.is_set():
+                followed = transition.applied - transition.interrupted - transition.yielded
+                if scoped:
+                    touched_rooms = {
+                        action.room for action, _ in writes if action.accessory_id in followed
+                    }
                 self.mark_active(
                     name,
                     scene,
-                    rooms - transition.ended_rooms.keys(),
+                    touched_rooms - transition.ended_rooms.keys(),
                     author,
+                    devices=followed if scoped else None,
                 )
             return self.finish_scene(
                 name,
@@ -429,15 +471,20 @@ class SceneEngine:
                 return char.get("last_value")
         return char["value"]
 
-    async def restore(self, name, actor, variant, run, version, ctx, routine, mode):
+    async def restore(
+        self, name, actor, variant, run, version, ctx, routine, mode, *, targets=None
+    ):
         from .engine import StepFailed, Stop
 
-        snapshot = self.previous(name)
+        snapshot = self.previous(name, targets)
+        saved_values = snapshot["values"]
+        if targets is not None:
+            saved_values = {aid: saved for aid, saved in saved_values.items() if aid in targets}
         owners = homekit_overrides(self.model, name, self.index, self.engine.house.values())
         writes = []
         missing = []
         unavailable = set()
-        for aid, saved in snapshot["values"].items():
+        for aid, saved in saved_values.items():
             device = self.index.accessories.get(aid)
             if not device:
                 unavailable.add(aid)
@@ -469,9 +516,10 @@ class SceneEngine:
             aids = [action.accessory_id for action, _ in writes]
             self.require_targets(version, aids)
             rooms = {action.room for action, _ in writes}
-            for room, active in list(self.active.items()):
-                if active.scene == name or room in rooms:
-                    self.active.pop(room, None)
+            # Undo restores the latest snapshot, which may be a scoped run's: end follow only
+            # in the rooms it writes back.
+            for room in rooms:
+                self.active.pop(room, None)
             transition = await self.apply(writes, 0, run, version, ctx)
         except (CapabilityError, StepFailed, Stop, asyncio.CancelledError):
             self.record(
@@ -495,7 +543,7 @@ class SceneEngine:
             aids,
             snapshot["id"],
             routine,
-            skipped=set(snapshot["values"]) - set(aids) - unavailable,
+            skipped=set(saved_values) - set(aids) - unavailable,
             missing=missing,
         )
 
@@ -547,7 +595,9 @@ class SceneEngine:
         return result
 
     async def apply(self, writes, fade, run, version, ctx, *, following=None):
-        transition = SceneTransition({action.room for action, _ in writes})
+        transition = SceneTransition(
+            {action.room for action, _ in writes}, {action.accessory_id for action, _ in writes}
+        )
         self.transition = transition if fade else None
         try:
             await self.apply_writes(writes, fade, run, version, ctx, transition, following)
@@ -728,10 +778,12 @@ class SceneEngine:
             if action.accessory_id in transition.skipped_devices
         )
 
-    def mark_active(self, name, scene, rooms, version):
+    def mark_active(self, name, scene, rooms, version, *, devices=None):
         adaptive = self.model["scenes"].get(name, {}).get("adaptive", False) or scene["adaptive"]
         for room in rooms:
-            self.active[room] = ActiveRoom(name, version, adaptive, self.engine.clock() + FOLLOW_S)
+            self.active[room] = ActiveRoom(
+                name, version, adaptive, self.engine.clock() + FOLLOW_S, devices
+            )
 
     @staticmethod
     def is_light(device):
@@ -882,7 +934,13 @@ class SceneEngine:
                 if not active.follows:
                     continue
                 for action in actions:
-                    if action.room != room or not self.follows(action):
+                    if (
+                        action.room != room
+                        or (
+                            active.devices is not None and action.accessory_id not in active.devices
+                        )
+                        or not self.follows(action)
+                    ):
                         continue
                     values = {}
                     for key in action.adaptive & THRESHOLD.keys():

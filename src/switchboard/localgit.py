@@ -125,6 +125,7 @@ class LocalGit:
 
     async def status(self, repo=None):
         checkouts = {}
+        truncated = False
         for root in self.roots:
             if not root.is_dir():
                 raise CapabilityError("backend_down", "Configured git root is unavailable")
@@ -149,6 +150,11 @@ class LocalGit:
                         raise CapabilityError(
                             "resource_denied", "Quoted worktree paths are unsupported"
                         )
+                    # Git lists all registered worktrees, including unrelated scratch
+                    # paths. Skip those before touching their files or metadata.
+                    if not any(Path(value).is_relative_to(root) for root in self.roots):
+                        truncated = True
+                        continue
                     worktree = self.safe(value)
                     self.metadata(worktree)
                     checkouts[worktree] = entry.name
@@ -162,4 +168,4 @@ class LocalGit:
                 return await self.status_one(path, name)
 
         rows = await asyncio.gather(*(one(path, name) for path, name in sorted(checkouts.items())))
-        return {"status": "ok", "checkouts": rows, "truncated": False}
+        return {"status": "ok", "checkouts": rows, "truncated": truncated}

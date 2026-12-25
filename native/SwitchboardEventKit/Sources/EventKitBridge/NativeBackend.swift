@@ -258,7 +258,7 @@ public actor NativeBackend: EventKitBackend {
       reminder.notes = request.text("notes")
       reminder.priority = request.number("priority") ?? 0
       if let due = request.text("due") {
-        reminder.dueDateComponents = try ItemEdits.dueComponents(due)
+        ItemEdits.setDue(reminder, try ItemEdits.dueComponents(due))
       }
       try store.save(reminder, commit: true)
       result = ["reminder": Self.reminderRow(reminder).json]

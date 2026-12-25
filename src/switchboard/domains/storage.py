@@ -73,6 +73,7 @@ VOLUME = obj(
     }
 )
 VOLUME["required"] = list(VOLUME["properties"])
+VOLUME["properties"]["trash_bytes"] = NULL_NUM
 CONTAINER = obj({**VOLUME["properties"], "trend": TREND}, [*VOLUME["required"], "trend"])
 ALERT = obj(
     {"name": string(80), "status": string(20), "down_since": NUM, "alerted": {"type": "boolean"}},
@@ -96,8 +97,8 @@ def register(registry):
         "Disk space, fill trends and SMART drive health for the Mac and remote hosts. "
         "Use when checking disk space, fill trends or SMART health. Requires ops:read "
         "and enabled storage config. Returns disks, APFS usage, volumes, trends and alerts "
-        "from the last sample under an hour old (see sampled_at); refresh forces a live, "
-        "standby-safe read.",
+        "from the last sample under an hour old. External-volume trends exclude measured "
+        "Trash; refresh forces a live, standby-safe read.",
         obj(
             {
                 "host": {**string(40), "pattern": "^[a-z0-9_-]{1,40}$"},

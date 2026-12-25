@@ -1,6 +1,6 @@
 ---
 name: switchboard-home
-description: Inspect and control Apple Home through Switchboard and HomeRelay, using stable IDs, policy allowlists and exact approvals for sensitive devices.
+description: Inspect and control Apple Home through HomeRelay and a Roborock vacuum through its loopback bridge. Use Switchboard policy and exact approvals for sensitive Home devices.
 ---
 
 Use `home_list` to find homes, rooms, accessories and scenes. Filter accessories
@@ -104,6 +104,19 @@ the returned cursor to continue backward. Device entries distinguish routines,
 HomeRelay clients, Apple Home automations and outside changes. Apple Home can
 group Siri, the Home app and a wall switch under the same outside actor.
 
+Use `home_day {date?}` to play back light levels, room visits and up to 40
+recent moments from a local date. The date defaults to today. Times are elapsed
+minutes from local midnight, including on DST days. Solar times are null when
+unavailable. A light marked `assumed` starts at 0 because its initial level is
+unknown.
+
+Use `home_timing_replay {variable, days?}` to compare the off delays allowed by
+an active occupancy setting in 30-second steps. The default is 14 days and the
+maximum is 30. The replay subtracts the historical delay from each completed
+visit's end, using the current delay when history is missing. Each option
+counts returns within five minutes after the light would go out and compares
+lighting time during observed gaps with the current setting.
+
 Use `home_rhythms {room?}` for usual occupancy by weekday or weekend in
 15-minute slots, and typical routine run times. Room rhythms use up to 180 days
 of history. A single detection under ten seconds is
@@ -143,7 +156,13 @@ overflow line. Window advice in Sleep is grouped with other digest notices.
 Walk totals follow those lines. A missed
 digest is queued once on restart. If delivery was interrupted after sending
 began, the preview lists the affected date and channel as uncertain.
-Urgent notices use high ntfy priority. Normal notices wait during quiet hours.
+Use `home_interruptions` (`home:read`) to see notice kinds and their lanes.
+Use `home_interruptions_set {kind, lane}` (`home:control`) to choose `now`,
+`digest` (20:00 local by default), or `never` for future notices. `now` sends
+during quiet hours. `locked` kinds support `now` and `digest`. With a webhook,
+unset lanes use the kind's default and urgent notices default to immediate.
+Without a webhook, unset lanes keep the producer's tier and quiet-hour rules.
+Urgent notices use high ntfy priority when delivered through ntfy.
 If a producer clears a keyed condition before a deferred notice is sent,
 delivery is skipped. Routine failures, self-activations and lights left on while away
 appear in the digest. An unlocked configured front door after departure or at
@@ -155,6 +174,27 @@ the source day, planned lighting sessions and final off actions.
 `home_insights` records days with no qualifying history. Replay writes use the
 model author's Home allowlist and are attributed to `routine:vacation_replay`.
 Final offs apply only while the engine still owns the light state it wrote.
+
+## Robot vacuum
+
+- Use `vacuum_status` for battery, current activity, settings and progress in
+  the returned `vacuum` object.
+  Use `vacuum_rooms` to discover names before cleaning specific rooms, and
+  `vacuum_map` to locate the robot and dock and see room sizes (`floor_m2` is
+  open floor the robot reaches; under furniture is not counted).
+- Use `vacuum_maintenance` for consumable life, with errors and water shortage
+  in `faults`. Its `needs_attention` list includes supplies at 10% or less. Use
+  `vacuum_history {limit?}` for recent runs and totals, with local timestamps.
+  These reads require `home:read`.
+- Use `vacuum_clean {action, rooms?, repeat?}` with `home:control`.
+  `start` accepts up to 12 room names and 1–3 passes for named rooms.
+  Confirm intent before starting a whole-home run unless the user requested it
+  directly. Use `pause`, `stop`, `dock` to send it home, or `locate`.
+  If a command times out or returns `status_unavailable`, check
+  `vacuum_status` before sending another command.
+
+If the Roborock bridge reports that it needs sign-in, the owner runs the bridge
+sign-in on its host.
 
 ## PlayStation 5
 

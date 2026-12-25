@@ -8,6 +8,7 @@ from typing import Any
 
 from .errors import CapabilityError
 from .execution import Execution
+from .names import canonical_name
 from .upstreams.orb import EVENT_METHODS
 
 MODERN_VERSION = "2026-07-28"
@@ -17,6 +18,8 @@ VERSION_KEY = "io.modelcontextprotocol/protocolVersion"
 CAPABILITIES_KEY = "io.modelcontextprotocol/clientCapabilities"
 SERVER_INFO_KEY = "io.modelcontextprotocol/serverInfo"
 SERVER_INFO = {"name": "switchboard", "version": "0.1.0"}
+# Leave headroom below the 60-second cutoff seen by MCP clients and older bridges.
+MCP_WAIT_SLICE_S = 50
 INSTRUCTIONS = (
     "Switchboard is the scoped home-server tool layer. Search tool descriptions by subject "
     "or the prefixes below; discovery is filtered by your policy. Skills are available as "
@@ -32,7 +35,7 @@ INSTRUCTIONS = (
     "For Orb cards use a unique card_id and retry only identical content. Subscribe to "
     "card.answered before asking and voice.transcribed before listening; refresh before "
     "refreshBefore and deduplicate eventId. Confirm consequential actions with the human. "
-    "Poll jobs_get until terminal; queued/running is not success. Use ops_switchboard_status "
+    "Wait for jobs with jobs_get wait_s; queued/running is not success. Use ops_switchboard_status "
     "on failure and switchboard_report_issue for bugs or missing capabilities."
 )
 
@@ -44,6 +47,7 @@ DOMAIN_MAP = {
     "dns_": "AdGuard Home DNS statistics and filtering pauses",
     "home_": "Apple Home lights, accessories, rooms and scenes",
     "tasks_": "Things to-dos, projects and areas",
+    "duet_": "Duet projects, open to-dos and inbox delivery",
     "reminders_": "Apple Reminders lists, due items and edits",
     "calendar_": "Calendar events, conflicts and edits",
     "notes_": "Markdown vault search and note reads",
@@ -344,7 +348,14 @@ class Protocol:
             name = params.get("name")
             if not isinstance(name, str):
                 raise ProtocolError(-32602, "Tool name must be a string")
-            value = await self.core.call(client, name, params.get("arguments", {}), ctx)
+            arguments = params.get("arguments", {})
+            if canonical_name(name) == "git_ci_wait" and isinstance(arguments, dict):
+                # MCP clients drop a call after about a minute and report Switchboard as
+                # down. Answer within it; timed_out tells the caller to ask again.
+                asked = arguments.get("timeout_s", MCP_WAIT_SLICE_S)
+                if type(asked) is int and asked >= MCP_WAIT_SLICE_S:
+                    arguments = {**arguments, "timeout_s": MCP_WAIT_SLICE_S}
+            value = await self.core.call(client, name, arguments, ctx)
             return {
                 "content": [{"type": "text", "text": json.dumps(value, allow_nan=False)}],
                 "structuredContent": value,

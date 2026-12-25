@@ -19,8 +19,9 @@ MAX_HISTORY = 5000
 
 
 class HouseStore:
-    def __init__(self, storage):
+    def __init__(self, storage, changed=lambda: None):
         self.db = storage.db
+        self.changed = changed
         self.db.executescript(SCHEMA)
         if "at" not in {row["name"] for row in self.db.execute("PRAGMA table_info(house_outbox)")}:
             with self.db:
@@ -40,6 +41,7 @@ class HouseStore:
         with self.db:
             self.db.execute("DELETE FROM house_values WHERE name=?", (name,))
             self.db.execute("DELETE FROM house_outbox WHERE name=?", (name,))
+        self.changed()
 
     def save(self, name, definition, record, change, now, ancestor=None):
         event = None
@@ -88,6 +90,7 @@ class HouseStore:
                     (name, name, MAX_HISTORY),
                 )
 
+        self.changed()
         return event
 
     def pending(self):
@@ -104,6 +107,17 @@ class HouseStore:
             }
             for row in self.db.execute("SELECT * FROM house_outbox ORDER BY seq")
         ]
+
+    def before_gap(self, name, at):
+        """The last value before the latest stretch of `unknown`, and when that began."""
+        row = self.db.execute(
+            "SELECT at, record FROM house_history WHERE name=? AND at<=? "
+            "AND json_extract(record,'$.to')='unknown' "
+            "AND json_extract(record,'$.from')!='unknown' "
+            "ORDER BY at DESC, id DESC LIMIT 1",
+            (name, at),
+        ).fetchone()
+        return (json.loads(row["record"])["from"], row["at"]) if row else (None, None)
 
     def acknowledge(self, seq):
         with self.db:

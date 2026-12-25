@@ -4,7 +4,7 @@ import re
 
 from .. import host_pressure
 from ..errors import CapabilityError
-from ..git import TAG, Git
+from ..git import MAX_PR_PAGE, TAG, Git
 from ..memory_subjects import MemorySubject
 from ..schema import obj, string
 from .common import array, output, require_one
@@ -55,7 +55,10 @@ PR_FIELDS = {
     "updated": S,
 }
 PR = obj(PR_FIELDS, PR_FIELDS)
-PR_LIST = obj({**PR_FIELDS, "ci_state": STATE}, (*PR_FIELDS, "ci_state"))
+PR_LIST = obj(
+    {**PR_FIELDS, "ci_state": STATE, "closing_refs": {**array(string(220)), "maxItems": 50}},
+    (*PR_FIELDS, "closing_refs"),
+)
 DETAIL = obj(
     {
         **PR_FIELDS,
@@ -70,7 +73,7 @@ DETAIL = obj(
         "reviews": {**array(obj({"author": S, "state": S}, ("author", "state"))), "maxItems": 100},
         "ci": CI,
     },
-    (*PR_FIELDS, "body", "files", "commits", "reviews", "ci"),
+    (*PR_FIELDS, "body"),
 )
 JOB = obj(
     {"id": ID, "name": S, "status": S, "conclusion": S}, ("id", "name", "status", "conclusion")
@@ -173,14 +176,17 @@ def register(registry):
         "Gitea pull requests",
         "Gitea pull requests across repos with branches, CI state and mergeability. "
         "Use when finding pull requests in one or all owner repositories. Requires git:read. "
-        "Returns up to 50 PRs (default 20), newest updated first, with branches, "
-        "draft/mergeable flags and head CI state; partial views are marked.",
+        "Returns up to 50 PRs (default 20) with closing references and head CI. "
+        "Use next_page with repo, or set include_ci=false for a lighter read.",
         {
             "repo": REPO,
             "state": {"type": "string", "enum": ["open", "closed", "all"]},
             "limit": LIMIT,
+            "page": {"type": "integer", "minimum": 1, "maximum": MAX_PR_PAGE},
+            "include_ci": B,
         },
-        output(prs={**array(PR_LIST), "maxItems": 50}),
+        output(prs={**array(PR_LIST), "maxItems": 50}, next_page={**ID, "maximum": MAX_PR_PAGE}),
+        max_chars=450_000,
     )
     declare(
         "git_pr",
@@ -188,8 +194,8 @@ def register(registry):
         "Gitea pull request detail: body, files, commits, reviews and CI checks. "
         "Use when reviewing a pull request and its CI. Requires git:read. Returns bounded "
         "untrusted body, up to 100 files, commits and reviews each, plus exact-head checks "
-        "and Actions runs; truncated CI cannot authorize writes.",
-        {"repo": REPO, "number": ID},
+        "and Actions runs. Set summary=true to read PR metadata and body only.",
+        {"repo": REPO, "number": ID, "summary": B},
         output(pr=DETAIL, truncated=B),
         required=("repo", "number"),
     )
@@ -255,8 +261,9 @@ def register(registry):
         "Wait for CI completion",
         "Wait for Gitea Actions CI completion on a PR or commit ref. "
         "Use when waiting for CI checks to complete before merging or tagging. Requires git:read. "
-        "Returns terminal CI state (success, failure, no_checks) or timed-out status with "
-        "waited duration and checks.",
+        "Returns terminal CI state (success, failure, no_checks) or timed_out with checks. "
+        "MCP calls return within 50 s. For longer waits run "
+        "`sb wait ci <repo> <number>` in the background.",
         {
             "repo": REPO,
             "number": ID,
@@ -372,15 +379,35 @@ def register(registry):
     )
 
 
+def resume_landings(core):
+    """Carry on the PR landings a restart (usually a deploy) interrupted.
+
+    git.land reads the PR afresh and treats an already merged one as done, so starting
+    it again is safe. The client's scope is checked again in case it changed meanwhile.
+    """
+    capability = core.registry.capabilities["git_pr_land"]
+    git = getattr(core, "git", None) or Git(core)
+    for job_id, name, client, args in core.jobs.interrupted:
+        if name != capability.name or not core.policy.allowed(client, capability):
+            core.jobs.update(job_id, "failed", result={"reason": "service restarted"})
+            continue
+
+        async def operation(_job_id, args=args):
+            return await git.land(args, pressure=host_pressure.sample)
+
+        core.jobs.start(job_id, operation, resume=args)
+    core.jobs.interrupted = []
+
+
 def register_land(registry):
     @registry.declare(
         "git_pr_land",
         "Land a Gitea pull request",
         "Gitea PR landing: rebase, wait for CI, merge. Use when landing an authorized PR. "
-        "Requires git:write and an allowlisted repo. Returns a job with steps and merged, "
-        "ci_failed, blocked or timeout status. Retries failures up to flake_retries (default 1) "
-        "once host pressure is not critical. Explicit allow_no_checks only permits absent "
-        "checks/runs when the base has no PR workflows.",
+        "Requires git:write and an allowlisted repo. Returns a job; wait with `sb wait job <id>`. "
+        "Ends merged, ci_failed (names checks and steps), blocked or timeout. Reruns failures up "
+        "to flake_retries (default 1), except title lint. allow_no_checks only permits absent "
+        "checks/runs on bases without PR workflows.",
         obj(
             {
                 "repo": REPO,
@@ -408,4 +435,4 @@ def register_land(registry):
         async def operation(job_id):
             return await git.land(args, pressure=host_pressure.sample)
 
-        return core.jobs.submit("git_pr_land", client, operation)
+        return core.jobs.submit("git_pr_land", client, operation, resume=args)

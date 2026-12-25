@@ -93,7 +93,11 @@ Validate alternative argument combinations in the handler, and in preflight
 when needed before approval creation, without changing canonical grant binding.
 Declare `always_load` sparingly and `max_result_chars` from bounded output sizes
 (at most 500000); approval-tier tools automatically require user interaction.
-The manifest emits all metadata as JSON. Our schema
+The manifest emits all metadata as JSON; `tools/list` leaves output schemas out so
+clients cannot cache them. An undeclared output field fails the tests and is dropped
+with one log line in production. A dashboard that polls a tool belongs on the change
+feed (`changes.py`): add a topic and call `core.changes.bump(topic)` where it changes.
+Our schema
 validator deliberately implements a small documented JSON Schema subset; new
 keywords must be implemented/tested rather than silently ignored.
 

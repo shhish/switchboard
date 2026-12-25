@@ -2,15 +2,18 @@
 
 import asyncio
 import errno
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import pytest
+from aiohttp import web
 
 from switchboard import _privacy_volume, hostcmd, privacy_prompts
 from switchboard.alert_config import monitor_settings
 from switchboard.monitor import PRIVACY_PROMPTS_PROBE
 
+from .conftest import running_app
 from .test_monitor import setup_monitor
 
 LINE = (
@@ -82,7 +85,7 @@ async def test_privacy_probe_can_be_silenced(core):
 @pytest.mark.parametrize(
     "error,expected",
     [
-        (None, "readable"),
+        (None, "unknown"),
         (errno.EINTR, "wedged"),
         (errno.EPERM, "denied"),
         (errno.EACCES, "denied"),
@@ -102,6 +105,30 @@ def test_child_classifies_filesystem_errors(monkeypatch, error, expected):
     monkeypatch.setattr(_privacy_volume.os, "scandir", scan)
     assert _privacy_volume.RESULTS[_privacy_volume.check("/fake/volume")] == expected
     scan.assert_called_once_with("/fake/volume")
+
+
+def test_child_reads_file_bytes_and_ignores_links(tmp_path, monkeypatch):
+    root = tmp_path / "media"
+    root.mkdir()
+    stat = _privacy_volume.os.stat
+
+    def stat_mount(path, *args, **kwargs):
+        if Path(path) == root:
+            return SimpleNamespace(st_dev=-1)
+        return stat(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_privacy_volume.os, "stat", stat_mount)
+        assert _privacy_volume.check(str(root)) == 13
+        (root / "films").mkdir()
+        (root / "films" / "empty").touch()
+        assert _privacy_volume.check(str(root)) == 13
+        (root / "films" / "film.mp4").write_bytes(b"frame")
+        real_read = _privacy_volume.os.read
+        read = Mock(side_effect=real_read)
+        patch.setattr(_privacy_volume.os, "read", read)
+        assert _privacy_volume.check(str(root)) == 0
+        assert read.call_args.args[1] == 1
 
 
 @pytest.mark.parametrize("missing", [True, False])
@@ -146,10 +173,10 @@ async def test_child_timeout_or_cancellation_kills_and_reaps(monkeypatch, cancel
     async def wait():
         started.set()
         await killed.wait()
+        process.returncode = -9
         return process.returncode
 
     def kill():
-        process.returncode = -9
         killed.set()
 
     process.wait = AsyncMock(side_effect=wait)
@@ -163,7 +190,7 @@ async def test_child_timeout_or_cancellation_kills_and_reaps(monkeypatch, cancel
         with pytest.raises(asyncio.CancelledError):
             await task
     else:
-        assert await asyncio.wait_for(task, 1) == "wedged"
+        assert await asyncio.wait_for(task, 1) == "unknown"
     process.kill.assert_called_once()
     assert process.wait.await_count == 2
     assert process.returncode == -9
@@ -208,6 +235,80 @@ async def test_log_is_optional_and_errors_do_not_hide_wedges(monkeypatch):
     assert (await privacy_prompts.sample(["/fake/volume"]))["status"] == "degraded"
     log.assert_not_called()
     assert (await privacy_prompts.sample(["/fake/volume"], log_detail=True))["status"] == "degraded"
+
+
+@pytest.mark.parametrize(
+    ("codes", "expected"),
+    [
+        ([206], "readable"),
+        ([404], "unknown"),
+        ([401], "unknown"),
+        ([404, 404, 404], "wedged"),
+        ([404, 404, 206], "readable"),
+    ],
+)
+async def test_p1_3_plex_requires_distinct_confirmed_failures(tmp_path, codes, expected):
+    token = tmp_path / "plex.token"
+    token.write_text("test-value")
+    token.chmod(0o600)
+    calls = []
+
+    async def handle(request):
+        assert request.headers["X-Plex-Token"] == "test-value"
+        calls.append(request.path)
+        if request.path == "/library/sections":
+            return web.json_response(
+                {"MediaContainer": {"Directory": [{"key": "1", "type": "movie"}]}}
+            )
+        if request.path == "/library/sections/1/all":
+            parts = [
+                {"key": "/library/parts/11/file.mp4", "file": "/elsewhere/movie.mp4"},
+                *[
+                    {
+                        "key": f"/library/parts/{22 + i}/100/file.mp4",
+                        "file": f"/fake/volume/movie{i}.mp4",
+                    }
+                    for i in range(len(codes))
+                ],
+            ]
+            return web.json_response(
+                {"MediaContainer": {"Metadata": [{"Media": [{"Part": parts}]}]}}
+            )
+        part = int(request.path.split("/")[3]) - 22
+        assert request.headers["Range"] == "bytes=0-0"
+        return web.Response(status=codes[part], body=b"x")
+
+    app = web.Application()
+    app.router.add_get("/{tail:.*}", handle)
+    async with running_app(app) as url:
+        assert (
+            await privacy_prompts.probe_plex(
+                {"url": url, "token_file": str(token)}, ["/fake/volume"]
+            )
+            == expected
+        )
+    assert len(calls) == 2 + len(codes)
+
+
+@pytest.mark.parametrize("plex_error", [False, True])
+async def test_p1_3_plex_worker_timeout_is_inconclusive(monkeypatch, plex_error):
+    monkeypatch.setattr(privacy_prompts, "sample_volume", AsyncMock(return_value="readable"))
+    worker = AsyncMock(side_effect=TimeoutError if plex_error else None, return_value="wedged")
+    monkeypatch.setattr(privacy_prompts._monitor_probe, "run", worker)
+    result = await privacy_prompts.sample(["/fake/volume"], plex={"url": "http://127.0.0.1:32400"})
+    assert result["status"] == ("up" if plex_error else "degraded")
+    assert result["volumes"] == {"readable": 1}
+    worker.assert_awaited_once()
+
+
+async def test_p1_3_plex_discovery_timeout_stays_unknown(monkeypatch):
+    discover = AsyncMock(side_effect=TimeoutError)
+    monkeypatch.setattr(privacy_prompts.Backends, "get", discover)
+    assert (
+        await privacy_prompts.probe_plex({"url": "http://127.0.0.1:32400"}, ["/fake/volume"])
+        == "unknown"
+    )
+    discover.assert_awaited_once()
 
 
 async def test_slow_child_never_blocks_cycles_or_counts_cached_samples(config, monkeypatch):
@@ -292,15 +393,25 @@ def test_invalid_privacy_configuration(settings):
         monitor_settings(settings)
 
 
-async def test_child_that_will_not_die_cannot_stall_later_samples(monkeypatch):
-    process = SimpleNamespace(returncode=None, kill=Mock())
+async def test_p1_4_stuck_volume_worker_closes_transport_and_backs_off(monkeypatch):
+    worker = privacy_prompts._monitor_probe
+    monkeypatch.setattr(worker, "children", worker.ChildCleanup())
+    process = SimpleNamespace(returncode=None, kill=Mock(), _transport=Mock())
 
     async def wait():
         await asyncio.Event().wait()  # Stuck in the kernel: kill never lands.
 
     process.wait = wait
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
+    spawn = AsyncMock(return_value=process)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(privacy_prompts, "VOLUME_TIMEOUT_S", 0.01)
-    monkeypatch.setattr(privacy_prompts, "REAP_TIMEOUT_S", 0.01)
-    assert await asyncio.wait_for(privacy_prompts.sample_volume("/fake/volume"), 1) == "wedged"
+    monkeypatch.setattr(worker, "REAP_TIMEOUT_S", 0.01)
+    for _ in range(3):
+        assert await asyncio.wait_for(privacy_prompts.sample_volume("/fake/volume"), 1) == "unknown"
+    spawn.assert_awaited_once()
     process.kill.assert_called_once()
+    process._transport.close.assert_called_once()
+    process.returncode = -9
+    process.wait = AsyncMock(return_value=0)
+    assert await privacy_prompts.sample_volume("/fake/volume") == "readable"
+    assert spawn.await_count == 2

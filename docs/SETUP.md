@@ -151,6 +151,36 @@ Python. Privacy denial produces `unknown` rather than a false device-down alert.
 For remote hosts, follow [the Pi agent setup](../pi-agent/README.md): fixed requests,
 restricted SSH keys, pinned host keys and no shell, forwarding, pairing or reboot.
 
+## Duet
+
+On an existing install, the owner adds `duet:read` and `duet:write` to the live
+`policy.yaml` scope lists for `owner`, `claude`, `codex` and `agy`. Leave `deepseek`
+out: it sends tool results to a remote model API, and Duet text is private.
+Add `duet:sync` to `cortex`. Policy reloads on the next call. Keep the existing
+Cortex token and grants. The sync scope is restricted to the Cortex identity.
+
+Cortex calls the authenticated loopback `/v1/call/<tool>` API with these arguments:
+
+| Tool | Arguments | Result fields used by Cortex |
+| --- | --- | --- |
+| `duet_mirror_put` | `{snapshot}` | `stored`, `receivedAt`, `todos`, `projects` |
+| `duet_inbox_pending` | `{}` | `todos` in delivery order |
+| `duet_inbox_ack` | `{ids}` | `acked` (up to 200 IDs per call) |
+| `duet_apps` | `{}` or `{repo}` | `apps` with `repo`, `name`, `accent`, `icon_sha`, and `icon_png_b64` when requested and available |
+
+The compact UTF-8 snapshot limit is 2 MiB. The phone saves queue items before
+acknowledging them and can dedupe by queue ID. Switchboard creates its private
+mirror, inbox, and icon cache automatically in its configured state directory.
+Without a supplied phone time zone, date filters use UTC.
+
+App appearance is read from the workspace app registry and the registered
+checkouts. The Mac needs an active Xcode installation with `actool` for Icon
+Composer bundles. Cortex should allow up to 65 seconds for a cold `duet_apps`
+call. A missing or failed asset returns null. For the phone icon route, Cortex
+uses `icon_sha` as the ETag, decodes `icon_png_b64` as PNG, and sets
+`Cache-Control: private, max-age=86400`. Cortex returns 304 for a matching
+`If-None-Match` and 404 when the icon is absent.
+
 ## Monitoring and results
 
 `ops_health` probes the configured non-finance service list concurrently and
@@ -160,6 +190,14 @@ incident state, reminders, recovery notifications and delivery retries. Configur
 ntfy and/or STARTTLS email with private secret files and explicit delivery-host
 allowlists. An optional private heartbeat URL file sends a native RFC1918 ping.
 Doctor checks setup without sending notifications.
+
+Home notices and their digest can use `alerts.webhook.url` and
+`alerts.webhook.token_file` with an owned, regular 0600 bearer-token file.
+The URL accepts HTTP(S) on literal loopback addresses. The sink receives a JSON
+POST with `id`, `at`, `tier`, `kind`, `title`, `message`, `sent_at`, and `category`
+when available. Times are Unix seconds. A 2xx response confirms delivery.
+Keep `alerts.ntfy.url_file` configured for fallback if the webhook takes five
+seconds or returns another status. Home notices use phone delivery channels.
 
 Before planned maintenance, use `ops_alerts_silence` with the configured probe;
 service-restart tools automatically silence linked probes and enforce a durable

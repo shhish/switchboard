@@ -134,11 +134,9 @@ async def test_timeout_and_invalid_output_are_safe(core):
     assert (await core.call("dot", "test.invalid", {}))["error"]["code"] == "handler_invalid"
 
 
-async def test_doctor_bad_backend_shape_and_homekit_tcc(core, fake_backends):
-    fake_backends[0]["/api/state"] = []
+async def test_doctor_homekit_tcc(core, fake_backends):
     fake_backends[0]["/api/v1/health"]["homekit"] = "notAuthorized"
     result = await core.call("dot", "ops_switchboard_status", {})
-    assert result["backends"]["frame"]["status"] == "down"
     assert result["backends"]["home"]["status"] == "degraded"
 
 

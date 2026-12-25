@@ -10,6 +10,7 @@ from time import monotonic
 from aiohttp import web
 
 from .auth import Tokens, loopback_host
+from .domains.duet import MAX_SNAPSHOT_BYTES
 from .errors import CapabilityError
 from .execution import Execution
 from .http_mcp import mcp_response, parse
@@ -93,6 +94,12 @@ def create_app(core):
         return await mcp_response(core, request, request[CLIENT_KEY])
 
     async def call(request):
+        if request[CLIENT_KEY] == "cortex" and request.match_info["name"] in (
+            "duet_mirror_put",
+            "duet.mirror_put",
+        ):
+            # Leave room for the snapshot argument wrapper on this authenticated route.
+            request = request.clone(client_max_size=MAX_SNAPSHOT_BYTES + MAX_REQUEST)
         args = await parse(request)
         ctx = Execution.from_headers(request.headers)
         if request[CLIENT_KEY] == "owner":
@@ -147,6 +154,18 @@ def create_app(core):
         result = core.audit.verify()
         return web.json_response({"status": "ok" if result["ok"] else "error", **result})
 
+    async def changes(request):
+        try:
+            wait_s = int(request.query.get("wait_s", 0))
+        except ValueError:
+            raise web.HTTPBadRequest(text="Invalid wait_s") from None
+        try:
+            return web.json_response(
+                await core.changes.wait(request[CLIENT_KEY], request.query.get("since", ""), wait_s)
+            )
+        except CapabilityError as exc:
+            return web.json_response(exc.result(), status=403)
+
     async def health(request):
         return web.json_response({"status": "ok", "service": "switchboard"})
 
@@ -154,10 +173,16 @@ def create_app(core):
     app.router.add_post("/mcp", mcp)
     app.router.add_post("/v1/call/{name}", call)
     app.router.add_get("/v1/tools", list_tools)
+    app.router.add_get("/v1/changes", changes)
     app.router.add_post("/v1/approvals/{id}/{decision:approve|deny}", resolve)
     app.router.add_get("/v1/approvals", approvals)
     app.router.add_get("/v1/audit", audit)
     app.router.add_get("/v1/audit/verify", audit_verify)
+
+    async def release_waiters(_):
+        core.changes.close()
+
+    app.on_shutdown.append(release_waiters)
 
     async def lifecycle(_):
         await core.start()

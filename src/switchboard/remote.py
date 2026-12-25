@@ -8,6 +8,7 @@ import stat
 from . import hostcmd
 from .config import validate_remote_hosts
 from .errors import CapabilityError
+from .names import known_name
 from .schema import validate
 
 
@@ -90,8 +91,7 @@ async def via_helper(core, host, request, argv, deadline_s, hosts):
 
 async def call(core, host_name, *tokens):
     hosts = validate_remote_hosts(core.config.remote_hosts)
-    if host_name not in hosts:
-        raise CapabilityError("not_found", "Unknown configured remote host")
+    host_name = known_name(host_name, hosts, "remote host")
     if not tokens or not all(isinstance(t, str) and t and " " not in t for t in tokens):
         raise CapabilityError("invalid_arguments", "Unsupported remote request")
     request = " ".join(tokens)

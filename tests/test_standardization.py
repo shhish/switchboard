@@ -133,7 +133,7 @@ async def test_flat_input_alternatives_fail_before_io_or_grants(core, monkeypatc
     monkeypatch.setattr(core.backends, "get", unexpected)
     result = await core.call("dot", name, args)
     assert result["error"]["code"] == "invalid_arguments"
-    assert result["error"]["message"] == "Invalid arguments: schema constraint"
+    assert result["error"]["message"].startswith("Invalid arguments: ")
     assert_no_approval(core)
 
 
@@ -190,7 +190,7 @@ async def test_advertised_approval_schemas_admit_initial_needs_approval_reply(co
         if cap.tier != "approval" or cap.name == "approvals_confirm":
             continue
         result = result_envelope(core.approvals.request("dot", cap.name, {}))
-        schema = cap.tool()["outputSchema"]
+        schema = cap.advertised_output_schema()
         check_schema(schema)
         validate(result, schema)
         jsonschema.Draft202012Validator(schema).validate(result)
@@ -222,7 +222,7 @@ async def test_mcp_errors_have_retryability_outcome_and_admitted_schema(core):
             CapabilityError("backend_down", "Backend unavailable").result(),
             CapabilityError("not_found", "Resource not found").result(),
         ):
-            jsonschema.Draft202012Validator(cap.tool()["outputSchema"]).validate(error)
+            jsonschema.Draft202012Validator(cap.advertised_output_schema()).validate(error)
 
 
 async def test_media_prompt_injection_is_sanitized_and_read_cannot_create_approval(

@@ -345,6 +345,7 @@ class RootActions:
         self.core = core
         self.tasks = {}
         self.lock = asyncio.Lock()
+        self.submitting = set()
 
     def schedule(self, ask_id):
         if ask_id not in self.tasks or self.tasks[ask_id].done():
@@ -395,8 +396,10 @@ class RootActions:
             message="Running",
         )
         # Save before crossing the socket: cancellation or restart cannot lose the nonce.
-        self.save(row["ask_id"], spec)
+        ask_id = row["ask_id"]
+        self.submitting.add(ask_id)
         try:
+            self.save(ask_id, spec)
             # A busy helper refuses before spending the approval, so waiting is safe.
             for attempt in range(30):
                 try:
@@ -413,7 +416,9 @@ class RootActions:
         except ElevateError:
             # Delivery may have succeeded. Recover through result; never replay run.
             action["message"] = "Checking root helper result"
-        self.save(row["ask_id"], spec)
+        finally:
+            self.submitting.discard(ask_id)
+        self.save(ask_id, spec)
 
     async def refresh(self, ask_id):
         async with self.lock:
@@ -422,6 +427,9 @@ class RootActions:
             spec = json.loads(row["spec"])
             action = spec.get("action", {})
             if action.get("type") != "run_as_root":
+                return
+            if ask_id in self.submitting:
+                # A concurrent read can see the saved nonce before a busy helper accepts it.
                 return
             if action.get("result") == "running":
                 try:
@@ -439,7 +447,8 @@ class RootActions:
                     "done": "Completed",
                     "failed": "Command failed",
                     "lost": "Root helper lost the job",
-                    "unknown": "Root helper does not know this job",
+                    "unknown": "Root helper has no receipt for this approval. "
+                    "Check the Mac before requesting a new Face ID approval.",
                 }.get(state, "Timed out waiting for root helper")
                 if "exit" in reply:
                     action["exit"] = reply["exit"]

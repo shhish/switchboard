@@ -79,7 +79,7 @@ def mac(core, tmp_path):
             return 0, "state = running\n", ""
         return 0, "", ""
 
-    async def probe(session, url, timeout_s):
+    async def probe(session, url, timeout_s, headers=None):
         return {"status": 200, "latency_ms": 1.0, "error": None}
 
     core.brew.runner = core.tunnel.runner = runner
@@ -364,7 +364,8 @@ async def test_tunnel_status_classification_and_no_secrets(mac):
     path.write_text(yaml.safe_dump(data, sort_keys=False))
     seen = []
 
-    async def probe(session, url, timeout_s):
+    async def probe(session, url, timeout_s, headers=None):
+        assert headers is None
         seen.append(url)
         if url.startswith("https:"):
             assert timeout_s == 8
@@ -389,6 +390,33 @@ async def test_tunnel_status_classification_and_no_secrets(mac):
     assert f"http://127.0.0.1:{9000 + last}/api/v1/" in seen
     assert result["credentials_file"] == "/private/tunnel.json"
     assert "service" not in result["routes"][0]
+
+
+async def test_own_public_listener_probes_discovery_with_its_host(mac):
+    core, path, _, _, _ = mac
+    core.config.public = {**core.config.public, "enabled": True, "hostname": "sb.example.com"}
+    data = parse(CONFIG)
+    data["ingress"] = [
+        {"hostname": "sb.example.com", "service": "http://127.0.0.1:18801"},
+        {"service": "http_status:404"},
+    ]
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+    seen = []
+
+    async def probe(session, url, timeout_s, headers=None):
+        seen.append((url, headers))
+        return {"status": 200, "latency_ms": 2, "error": None}
+
+    core.tunnel.probe = probe
+    result = await core.call("codex", "ops_tunnel_status", {})
+    assert result["routes"][0]["state"] == "ok"
+    assert sorted(seen) == [
+        (
+            "http://127.0.0.1:18801/.well-known/oauth-authorization-server",
+            {"Host": "sb.example.com"},
+        ),
+        ("https://sb.example.com/.well-known/oauth-authorization-server", None),
+    ]
 
 
 def test_edit_preserves_crlf_and_unrelated_yaml():
@@ -546,7 +574,7 @@ async def test_http_probe_timeouts_redirects_body_privacy_and_concurrency(mac, m
             pytest.fail("Never read origin or public response bodies")
 
     class Session:
-        def get(self, url, *, timeout, allow_redirects):
+        def get(self, url, *, timeout, allow_redirects, headers=None):
             assert allow_redirects is False and timeout.total in {5, 8}
             seen.append((url, timeout.total))
             return Response()

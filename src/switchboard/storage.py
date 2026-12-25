@@ -181,6 +181,7 @@ class Storage:
         for table, additions in {
             "approvals": {"detail": "TEXT"},
             "monitor_state": {"latency_ms": "REAL"},
+            "storage_samples": {"trash_bytes": "INTEGER"},
             "board_cards": {"title": "TEXT", "column_name": "TEXT"},
         }.items():
             columns = {row["name"] for row in self.db.execute(f"PRAGMA table_info({table})")}

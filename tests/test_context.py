@@ -434,7 +434,7 @@ async def test_room_names_in_distinct_homes_are_ambiguous(core, context, fake_ba
     assert {r["id"] for r in result["candidates"]} == {"a2", "a3", "a-other"}
 
 
-async def test_policy_example_cortex_ops_weather_and_git_reads(core, config):
+async def test_policy_example_cortex_tool_allowlist(core, config):
     from pathlib import Path
 
     (config.config_dir / "policy.yaml").write_text(
@@ -446,6 +446,7 @@ async def test_policy_example_cortex_ops_weather_and_git_reads(core, config):
         "approvals_answer",
         "approvals_pending",
         "board_answer",
+        "board_answers",
         "board_ask_media",
         "board_ask_wait",
         "board_card",
@@ -453,6 +454,14 @@ async def test_policy_example_cortex_ops_weather_and_git_reads(core, config):
         "dns_query_log",
         "dns_rules",
         "dns_stats",
+        "duet_apps",
+        "duet_done_ack",
+        "duet_done_pending",
+        "duet_inbox_ack",
+        "duet_inbox_pending",
+        "duet_mirror_put",
+        "duet_moves_ack",
+        "duet_moves_pending",
         "elevate_pair",
         "elevate_status",
         "git_ci_log",
@@ -523,7 +532,7 @@ def test_policy_example_deepseek_reads_service_state_only():
     assert not {
         s
         for s in scopes
-        if s.split(":")[0] in ("calendar", "reminders", "tasks", "home", "context")
+        if s.split(":")[0] in ("calendar", "reminders", "tasks", "home", "context", "duet")
     }
     assert not scopes & {
         "ops:silence",

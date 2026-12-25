@@ -6,7 +6,16 @@ from pathlib import Path
 from .. import elevate
 from ..errors import CapabilityError
 from ..schema import obj, string
-from .board import ASK, ASK_ID, CARD_REF, ROOT_ARGS, ROOT_KEY, ROOT_STEPS, ROOT_TIMEOUT
+from .board import (
+    ASK,
+    ASK_ID,
+    CARD_REF,
+    ROOT_ARGS,
+    ROOT_KEY,
+    ROOT_PROMPT,
+    ROOT_STEPS,
+    ROOT_TIMEOUT,
+)
 from .common import array
 
 REASON = {
@@ -30,7 +39,7 @@ async def request(core, client, args):
     try:
         question = {"prompt": core.board.ask_prompt(reason)}
     except CapabilityError:
-        question = {"prompt": "Approve this root request?", "detail": reason}
+        question = {"prompt": ROOT_PROMPT, "detail": reason}
     action = {
         "type": "run_as_root",
         **{k: v for k, v in args.items() if k not in {"card", "reason"}},

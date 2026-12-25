@@ -52,8 +52,9 @@ Routines have a dotted lowercase name, `triggers`, `steps`, and optional
   Phone on Wi-Fi turn on. It also fires during departure grace while
   `person_home` still reads `home`.
 - `variable: {name: house_mode, from: Home, to: Away}`: a value change. Both filters are optional.
-  Transitions involving `unknown` appear in the journal and history. To trigger a
-  routine on one of these transitions, set `to: unknown` or `from: unknown` explicitly.
+  Transitions involving `unknown` appear in the journal and history. For a room, an outage is a
+  gap: the change is compared with what the room was before it, so walking in afterwards still
+  runs the routine. To trigger on the outage itself, set `to: unknown` or `from: unknown`.
 - `event: {name: leaving}`: a named event from the active house model.
 
 **Conditions** (`all`, `any`, `not` to combine): `device` with `is`/`above`/`below` (and `for`);
@@ -86,6 +87,14 @@ Switchboard tool the routine's scopes allow; management and approval tools are e
   device using HomeRelay bounds and step sizes. The engine needs a reading from
   each selected device and lists unknown readings together. It saves the
   absolute targets before writing and resumes from those targets after restart.
+- Scope a house model scene with
+  `scene.run: {scene: evening, rooms: [Living Room, Kitchen], only_on: true, toggle: false}`.
+  `rooms` takes a non-empty list of names defined by the scene or its variants.
+  With `only_on: true`, the step applies the scene's actions only to devices
+  currently on, including any action that turns one off. The default is false.
+  The plan shows eligible devices. When those devices match, toggle restores
+  their values from the latest snapshot that includes any of them.
+  `home_scene_run` accepts the same options.
 - Use `choose:` for an ordered list of `{when, steps}` branches and an optional
   sibling `otherwise:`. The first match runs. The journal records the chosen
   branch and any unknown conditions it evaluated.
@@ -299,8 +308,9 @@ missing from every scene.
 
 While a scene is active in a room, `adaptive: true` adjusts dynamic brightness
 and colour temperature every five minutes on lights that are on. Manual changes
-and other Apple Home scenes end adaptive follow in the rooms they touch. A new
-scene run or undo interrupts a fade already in progress. Use
+and other Apple Home scenes end adaptive follow in the rooms they touch. Scoped
+runs follow only the devices they adjust and interrupt only overlapping fades.
+Undo restores the devices saved in the snapshot. Use
 `adaptive_owner: homekit` to leave a bulb's colour temperature to HomeKit when its
 adaptive characteristic is hidden.
 

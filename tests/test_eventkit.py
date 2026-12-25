@@ -4,12 +4,13 @@ import asyncio
 import contextlib
 import json
 import shutil
+import sys
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from switchboard import cli
+from switchboard import _monitor_probe, cli
 from switchboard.config import Config
 from switchboard.errors import CapabilityError
 from switchboard.eventkit import MAX_RESPONSE, EventKit
@@ -161,34 +162,15 @@ async def test_native_reads_and_filters(core, socket_helper, fake_backends):
     assert "NEVER_RETURN" not in json.dumps(result)
 
 
-@pytest.mark.parametrize(
-    "entity,name,ids",
-    [
-        ("events", "calendar_upcoming", "calendar_ids"),
-        ("reminders", "reminders_due", "list_ids"),
-    ],
-)
-@pytest.mark.parametrize("authorization", ["not_determined", "denied", "restricted", "write_only"])
-async def test_unavailable_authorization_falls_back(
-    core, socket_helper, entity, name, ids, authorization
-):
-    state, calls, _ = socket_helper
-    state["status"][entity] = authorization
-    result = await core.call("dot", name, {"days": 31})
-    assert "FrameServer" in result["coverage"]
-    assert len(calls) == 1 and calls[0]["method"] == "status"
-    filtered = await core.call("dot", name, {ids: ["id"]})
-    assert filtered["error"]["code"] == "backend_unavailable"
-
-
 async def test_helper_missing_and_revoked_during_read(core, socket_helper):
     state, calls, path = socket_helper
     state["events.list"] = {"ok": False, "error": {"code": "unauthorized", "message": "PRIVATE"}}
-    assert "FrameServer" in (await core.call("dot", "calendar_upcoming", {}))["coverage"]
+    revoked = await core.call("dot", "calendar_upcoming", {})
+    assert revoked["error"]["code"] == "eventkit_unauthorized"
+    assert "PRIVATE" not in json.dumps(revoked)
     path.unlink()
-    assert "FrameServer" in (await core.call("dot", "reminders_due", {}))["coverage"]
-    result = await core.call("dot", "calendar_list_calendars", {})
-    assert result["error"]["code"] == "backend_down"
+    for name in ("calendar_upcoming", "reminders_due", "calendar_list_calendars"):
+        assert (await core.call("dot", name, {}))["error"]["code"] == "backend_down"
     assert all(c["method"] != "request_access" for c in calls)
 
 
@@ -364,7 +346,7 @@ async def test_no_automatic_write_retry_or_backend_error_leak(core, config, sock
         {"socket": 12},
         {"socket": ""},
         {"socket": "/" + "x" * 104},
-        {"url": "http://127.0.0.1:8095"},
+        {"url": "http://127.0.0.1:9"},
         {"enabled": "true"},
     ],
 )
@@ -474,13 +456,18 @@ async def test_lan_probes_use_helper_and_output_schema(core, socket_helper, repl
     assert result["services"][0]["status"] == expected
     if expected == "unknown":
         assert result["summary"]["unknown"] == 1
-        assert result["services"][0]["reason"] == "local network permission needed"
+        reason = (
+            "invalid network probe response"
+            if "http_status" in reply
+            else "local network permission needed"
+        )
+        assert result["services"][0]["reason"] == reason
     assert calls == [{"method": "net.probe", "args": {"url": "http://172.20.0.2/health"}}]
     assert "PRIVATE" not in json.dumps(result)
     assert "172.20" not in json.dumps(result)
 
 
-async def test_unreachable_helper_is_unknown_and_loopback_stays_direct(core, socket_helper):
+async def test_p1_6_unreachable_helper_is_unknown_and_loopback_stays_direct(core, socket_helper):
     from aiohttp import web
 
     from switchboard.config import validate_probes
@@ -500,7 +487,37 @@ async def test_unreachable_helper_is_unknown_and_loopback_stays_direct(core, soc
     by_name = {row["name"]: row for row in result["services"]}
     assert by_name["local"]["status"] == "up"
     assert by_name["lan"]["status"] == "unknown"
+    assert by_name["lan"]["reason"] == "network probe helper unavailable"
     assert not calls
+
+
+async def test_p1_5_lan_worker_does_not_import_server(core, socket_helper, monkeypatch):
+    state, calls, _ = socket_helper
+    state["net.probe"] = {"http_status": 200, "latency_ms": 1}
+    monkeypatch.setitem(sys.modules, "switchboard.server", None)
+    result = await _monitor_probe.work(
+        "lan", [core.config.backends["eventkit"], "http://172.20.0.1/"]
+    )
+    assert result["http_status"] == 200
+    assert calls[0]["method"] == "net.probe"
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("backend_down", "unavailable"),
+        ("backend_invalid", "unavailable"),
+        ("eventkit_timeout", "timeout"),
+        ("eventkit_unauthorized", "denied"),
+        ("eventkit_resource_denied", "denied"),
+    ],
+)
+async def test_p1_6_only_explicit_permission_errors_are_denied(monkeypatch, error, expected):
+    async def fail(*args):
+        raise CapabilityError(error, "private")
+
+    monkeypatch.setattr(EventKit, "call", fail)
+    assert await _monitor_probe.work("lan", [{}, "http://172.20.0.1/"]) == {"error": expected}
 
 
 async def test_net_request_access_is_local_owner_only(config, socket_helper):

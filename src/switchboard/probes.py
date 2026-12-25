@@ -10,8 +10,7 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-from .errors import CapabilityError
-from .eventkit import EventKit
+from . import _monitor_probe
 
 
 def is_lan(url):
@@ -58,7 +57,9 @@ class HealthProbes:
         return await asyncio.shield(self.task)
 
     async def _run(self):
-        services = await asyncio.gather(*(self.probe(probe) for probe in self.config.probes))
+        services = await asyncio.gather(
+            *(self.bounded_probe(probe) for probe in self.config.probes)
+        )
         services.sort(key=lambda row: (row["group"], row["name"]))
         self.cached = {
             "status": "ok",
@@ -75,26 +76,56 @@ class HealthProbes:
         self.cached_at = monotonic()
         return self.cached
 
+    async def bounded_probe(self, probe):
+        started = monotonic()
+        try:
+            if self.uses_lan_helper(probe):
+                return await self.probe(probe)
+            async with asyncio.timeout(max(8, probe.get("timeout_s", PROBE_TIMEOUT_S) + 2)):
+                return await self.probe(probe)
+        except TimeoutError:
+            status, reason = "down", "timeout"
+        except Exception:
+            status, reason = "degraded", "probe failed"
+        return {
+            "name": probe["name"],
+            "group": probe.get("group", ""),
+            "status": status,
+            "reason": reason,
+            "latency_ms": round((monotonic() - started) * 1000, 2),
+        }
+
+    def uses_lan_helper(self, probe):
+        return is_lan(probe["url"]) and self.config.backends["eventkit"].get("enabled", False)
+
     async def probe(self, probe):
         if self.session is None:
             raise RuntimeError("Probe session not started")
         started = monotonic()
         result = {"name": probe["name"], "group": probe.get("group", ""), "status": "down"}
-        if is_lan(probe["url"]) and self.config.backends["eventkit"].get("enabled", False):
+        if self.uses_lan_helper(probe):
             try:
                 async with self.lan_limit:
                     # The helper applies its own short request timeout to LAN probes.
-                    data = await EventKit(self.config, timeout=4).call(
-                        "net.probe", {"url": probe["url"]}
+                    data = await _monitor_probe.run(
+                        "lan", [self.config.backends["eventkit"], probe["url"]], timeout_s=6
                     )
-                if data.get("local_network_denied") is True or data.get("error") in (
+                if not isinstance(data, dict) or data.get("error") == "unavailable":
+                    result.update(status="unknown", reason="network probe helper unavailable")
+                elif data.get("local_network_denied") is True or data.get("error") in (
                     "denied",
                     "local_network_denied",
                 ):
-                    raise CapabilityError("permission_needed", "Local network access unavailable")
-                if "error" in data:
-                    if data["error"] not in ("timeout", "refused", "unreachable", "tls", "other"):
-                        raise ValueError
+                    result.update(status="unknown", reason="local network permission needed")
+                elif "error" in data and data["error"] not in (
+                    "timeout",
+                    "refused",
+                    "unreachable",
+                    "tls",
+                    "other",
+                ):
+                    raise ValueError
+                elif "error" in data:
                     result["reason"] = data["error"]
                 else:
                     code, latency = data.get("http_status"), data.get("latency_ms")
@@ -112,8 +143,10 @@ class HealthProbes:
                         latency_ms=latency,
                     )
                     return result
-            except (CapabilityError, ValueError):
-                result.update(status="unknown", reason="local network permission needed")
+            except ValueError:
+                result.update(status="unknown", reason="invalid network probe response")
+            except TimeoutError:
+                result["reason"] = "timeout"
             result["latency_ms"] = round((monotonic() - started) * 1000, 2)
             return result
         try:

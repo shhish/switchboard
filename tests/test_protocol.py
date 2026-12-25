@@ -241,7 +241,7 @@ def test_cli_request_timeout_selection(arguments, expected):
     assert request_timeout_s(arguments) == expected
 
 
-@pytest.mark.parametrize(("arguments", "expected"), [({"timeout_s": 600}, 630), ({}, 60)])
+@pytest.mark.parametrize(("arguments", "expected"), [({"timeout_s": 600}, 630), ({}, 330)])
 async def test_cli_call_passes_request_timeout(server, config, monkeypatch, arguments, expected):
     request = aiohttp.ClientSession.request
     timeouts = []
@@ -277,15 +277,18 @@ async def test_declarative_tool_meta_both_eras(server, config, modern):
     core, _, _ = server
     from .conftest import change_policy
 
-    change_policy(
-        config,
-        lambda p: p["clients"]["owner"].update(
+    def enable_catalog(policy):
+        policy["clients"]["owner"].update(
             scopes=sorted({cap.scope for cap in core.registry.capabilities.values()}),
             trust_client_confirmation=True,
-        ),
-    )
-    _, reply = await post(server, config, message("tools/list", modern=modern), client="owner")
-    tools = {t["name"]: t for t in reply["result"]["tools"]}
+        )
+        policy["clients"]["cortex"]["scopes"] = ["duet:sync"]
+
+    change_policy(config, enable_catalog)
+    tools = {}
+    for client in ("owner", "cortex"):
+        _, reply = await post(server, config, message("tools/list", modern=modern), client=client)
+        tools.update({t["name"]: t for t in reply["result"]["tools"]})
     assert {
         name for name, tool in tools.items() if tool.get("_meta", {}).get("anthropic/alwaysLoad")
     } == {"ops_health", "context_resolve", "switchboard_report_issue"}
@@ -325,6 +328,7 @@ def test_instructions_domains_follow_registered_tools():
     assert len(instructions) <= 3500
     assert "console_*: PS5" in instructions and "media_*: Plex" in instructions
     assert "storage_*: disk space" in instructions and "git_*: Gitea" in instructions
+    assert "duet_*: Duet projects" in instructions
     assert "orb_*:" not in instructions
     extended = server_instructions([*names, "orb_show"])
     assert "orb_*:" in extended

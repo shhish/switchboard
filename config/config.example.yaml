@@ -96,10 +96,6 @@ probes:
     label: Xteink
     url: http://127.0.0.1:8790/
     group: apps
-  - name: frameserver
-    label: FrameServer
-    url: http://127.0.0.1:8095/health
-    group: apps
   - name: adguard
     label: AdGuard Home (Pi)
     url: http://172.20.0.2:3000/
@@ -179,6 +175,14 @@ monitor:
     enabled: false
     # client: codex
     # card: example/maintenance#1
+  # Restart a hung service on its own. When a service with `restart: true` has a
+  # confirmed outage (alerted, not silenced, the Mac itself reachable), the monitor
+  # calls ops_service_restart as this existing non-owner client: up to three times
+  # per outage, 15 minutes apart. Core enforces that client's ops:restart scope and
+  # the restart cooldown, and audits each call. launchd KeepAlive can't see a hang.
+  auto_restart:
+    enabled: false
+    # client: codex
   # Dead-man ping after each completed cycle, through the enabled native EventKit helper.
   # File contains one HTTP(S) RFC1918 IPv4 URL, no query/fragment/userinfo; path <=200.
   # Owned regular 0600 file only; never display or log its URL.
@@ -186,6 +190,10 @@ monitor:
 alerts:
   allowed_hosts: [ntfy.sh]
   allowed_smtp_hosts: [smtp.gmail.com]
+  # Optional sink for home notices and the home digest. A failed POST falls back to ntfy.
+  # webhook:
+  #   url: http://127.0.0.1:8080/home-notifications
+  #   token_file: ~/.config/switchboard/secrets/home-notifications.token
   # ntfy:
   #   url_file: ~/.config/switchboard/secrets/ntfy.url  # Full HTTPS topic URL; owned 0600.
   # email:
@@ -315,11 +323,6 @@ backends:
     # Owner provisions a separate control token (without --read-only):
     # ~/workspace/projects/repos/HomeRelay/scripts/homerelay-token \
     #   add switchboard-control > ~/.config/switchboard/secrets/homerelay-control.token
-  frame:
-    url: http://127.0.0.1:8095
-    # Optional when FrameServer adds authentication:
-    # token_file: ~/.config/switchboard/secrets/frameserver-read.token
-    # GET /api/state only; calendar/reminders fields, never markets or weather.
   # Notes shares the native socket; file access stays in the signed helper.
   notes:
     enabled: false

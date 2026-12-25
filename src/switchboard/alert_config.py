@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from .auth import loopback_host
 from .netrules import RFC1918_NETWORKS
 
 DEFAULT_MONITOR = {
@@ -21,6 +22,8 @@ DEFAULT_MONITOR = {
     "privacy_volumes": [],
     "privacy_log_detail": False,
     "privacy_reset": {"enabled": False},
+    # Restart a hung service (restart: true in services) once its outage is confirmed.
+    "auto_restart": {"enabled": False},
 }
 
 
@@ -91,6 +94,18 @@ def monitor_settings(value):
     if reset.get("enabled") and not {"client", "card"} <= reset.keys():
         raise ValueError("Enabled privacy reset requires a client and card")
     result["privacy_reset"] = {"enabled": False, **reset}
+    auto = result["auto_restart"]
+    if (
+        not isinstance(auto, dict)
+        or set(auto) - {"enabled", "client"}
+        or type(auto.get("enabled", False)) is not bool
+    ):
+        raise ValueError("Invalid auto restart settings")
+    if "client" in auto and (auto["client"] not in CLIENTS or auto["client"] == "owner"):
+        raise ValueError("Auto restart requires an existing non-owner client")
+    if auto.get("enabled") and "client" not in auto:
+        raise ValueError("Enabled auto restart requires a client")
+    result["auto_restart"] = {"enabled": False, **auto}
     return result
 
 
@@ -116,6 +131,7 @@ def heartbeat_url(value):
 def alert_settings(value):
     if not isinstance(value, dict) or set(value) - {
         "ntfy",
+        "webhook",
         "email",
         "allowed_hosts",
         "allowed_smtp_hosts",
@@ -131,6 +147,7 @@ def alert_settings(value):
             raise ValueError("Invalid alert host allowlist")
     for channel, fields in {
         "ntfy": {"url_file"},
+        "webhook": {"url", "token_file"},
         "email": {
             "host",
             "port",
@@ -147,6 +164,8 @@ def alert_settings(value):
         if not isinstance(settings, dict) or set(settings) != fields:
             raise ValueError("Invalid alert channel fields; use secret FILE paths")
         settings = dict(settings)
+        if channel == "webhook":
+            webhook_url(settings["url"])
         for key in fields:
             if key.endswith("_file"):
                 path = settings[key]
@@ -166,6 +185,19 @@ def alert_settings(value):
             raise ValueError("SMTP requires an allowlisted host and STARTTLS")
         result[channel] = settings
     return result
+
+
+def webhook_url(value):
+    if isinstance(value, str) and not any(
+        c.isspace() or ord(c) < 32 or ord(c) == 127 or c in "?#\\" for c in value
+    ):
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme in ("http", "https") and loopback_host(parsed.netloc):
+                return value
+        except ValueError:
+            pass
+    raise ValueError("Alert webhook URL must use HTTP(S) and a literal loopback IP")
 
 
 def ntfy_url(value, settings):

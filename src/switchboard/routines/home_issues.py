@@ -171,6 +171,7 @@ class HomeIssues:
             detail,
             tier=tier,
             group=f"home-issue:{ident}",
+            origin=kind,
             commit=False,
         )
 

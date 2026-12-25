@@ -25,11 +25,18 @@ def main():
         if name == "SessionEnd":
             call(sb, client, "agents_bye", args, deadline)
         elif name == "UserPromptSubmit" and isinstance(event.get("prompt"), str):
+            # A harness message (<task-notification>, <system-reminder>) is not the task:
+            # keep what the session said it was doing.
+            doing = clean(event["prompt"], 80)
             hello = call(
                 sb,
                 client,
                 "agents_hello",
-                {**args, "doing": clean(event["prompt"], 80), "state": "working"},
+                {
+                    **args,
+                    **({} if doing.startswith("<") else {"doing": doing}),
+                    "state": "working",
+                },
                 deadline,
             )
             if hello["unread"]:

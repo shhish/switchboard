@@ -31,6 +31,8 @@ class Capability:
     # Free-text fields the audit log stores only as {len, sha256}, whatever their length
     # (message bodies, notes, memory text). Short scalars elsewhere are kept verbatim.
     audit_hash_fields: frozenset = field(default=frozenset(), compare=False)
+    # Wire fields that must round-trip without display-text normalization.
+    result_verbatim_fields: frozenset = field(default=frozenset(), compare=False)
     always_load: bool = False
     max_result_chars: int | None = None
     memory: MemorySubject | None = field(default=UNDECLARED)
@@ -137,6 +139,9 @@ class Capability:
         }
 
     def tool(self):
+        """The MCP listing. It leaves out outputSchema on purpose: clients cache it and
+        reject good answers after a deploy adds a field, and it was 80% of the listing.
+        Core still checks every answer, and the manifest documents the shape."""
         meta = {}
         if self.tier == "approval":
             meta["anthropic/requiresUserInteraction"] = True
@@ -149,7 +154,6 @@ class Capability:
             "title": self.title,
             "description": self.description,
             "inputSchema": self.wire_schema,
-            "outputSchema": self.advertised_output_schema(),
             "annotations": self.annotations,
             **({"_meta": meta} if meta else {}),
         }
@@ -157,6 +161,7 @@ class Capability:
     def manifest(self):
         return {
             **self.tool(),
+            "outputSchema": self.advertised_output_schema(),
             "scope": self.scope,
             "tier": self.tier,
             "timeout_s": self.timeout_s,

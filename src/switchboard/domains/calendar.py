@@ -1,18 +1,16 @@
-"""Native EventKit events with an explicit, limited FrameServer read fallback."""
+"""Native EventKit events."""
 
 from datetime import UTC, datetime, timedelta
 
 from ..errors import CapabilityError
 from ..memory_subjects import MemorySubject
 from ..schema import obj, string
-from .common import array, output, pick, selected
+from .common import array, output, selected
 from .eventkit_common import (
     DAYS,
     IDS,
     TIME,
     metadata,
-    native_read,
-    require_unfiltered,
     resource,
     rows,
 )
@@ -28,10 +26,10 @@ def register(registry):
         "Upcoming calendar events",
         "Calendar upcoming events and conflicts. Use when checking upcoming events or a "
         "calendar conflict. Requires calendar read access and a window up to 31 days. Returns "
-        "events and coverage; FrameServer fallback has limited dates and no IDs.",
+        "events and coverage; it needs the authorized EventKit helper.",
         obj({"days": DAYS, "calendar_ids": IDS}),
         scope="calendar:read",
-        service="eventkit+frame",
+        service="eventkit",
         output_schema=output(
             events=array(EVENT),
             requested_days={"type": "integer"},
@@ -49,36 +47,15 @@ def register(registry):
         request = {"start": now.isoformat(), "end": end.isoformat(), "limit": 200}
         if "calendar_ids" in args:
             request["calendar_ids"] = args["calendar_ids"]
-        data = await native_read(core, "events", "events.list", request)
-        if data is not None:
-            return {
-                "status": "ok",
-                "events": rows(data, "events", EVENT_FIELDS),
-                "requested_days": days,
-                "coverage": "EventKit covers the requested window (up to 200 events)",
-                "event_ids_available": True,
-                "truncated": bool(data.get("truncated", False)),
-                **metadata(data),
-            }
-        require_unfiltered(args, "calendar_ids")
-        data = await core.backends.get("frame", "/api/state")
-        events = []
-        for row in data.get("events", []):
-            try:
-                start = datetime.fromisoformat(row["start"].replace("Z", "+00:00"))
-                finish = datetime.fromisoformat(row["end"].replace("Z", "+00:00"))
-                if finish > now and start < end:
-                    events.append(pick(row, ("title", "start", "end", "allDay", "location")))
-            except (KeyError, ValueError, TypeError):
-                raise CapabilityError("backend_invalid", "frame: invalid event dates") from None
-        events.sort(key=lambda item: item["start"])
+        data = await core.backends.eventkit.call("events.list", request)
         return {
             "status": "ok",
-            "events": events[:30],
+            "events": rows(data, "events", EVENT_FIELDS),
             "requested_days": days,
-            "coverage": "FrameServer supplies today and tomorrow only; not a full requested window",
-            "event_ids_available": False,
-            "truncated": len(events) > 30,
+            "coverage": "EventKit covers the requested window (up to 200 events)",
+            "event_ids_available": True,
+            "truncated": bool(data.get("truncated", False)),
+            **metadata(data),
         }
 
     @registry.declare(

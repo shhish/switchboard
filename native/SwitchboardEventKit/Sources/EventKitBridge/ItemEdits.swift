@@ -50,10 +50,25 @@ enum ItemEdits {
     if let notes = request.text("notes") { reminder.notes = notes }
     if let priority = request.number("priority") { reminder.priority = priority }
     if request.args["due"] == .null {
-      reminder.dueDateComponents = nil
+      setDue(reminder, nil)
     } else if let value = request.text("due") {
-      reminder.dueDateComponents = try dueComponents(value)
+      setDue(reminder, try dueComponents(value))
     }
+  }
+
+  // A due time alone only marks the reminder: without an alarm nothing rings.
+  // The alarm at a fixed time follows the due time; one for a place, or set
+  // relative to it, is the owner's and stays.
+  static func setDue(_ reminder: EKReminder, _ due: DateComponents?) {
+    for alarm in reminder.alarms ?? []
+    where alarm.absoluteDate != nil && alarm.structuredLocation == nil {
+      reminder.removeAlarm(alarm)
+    }
+    reminder.dueDateComponents = due
+    guard let due, due.hour != nil else { return }
+    var calendar = Calendar.current
+    calendar.timeZone = due.timeZone ?? .current
+    if let date = calendar.date(from: due) { reminder.addAlarm(EKAlarm(absoluteDate: date)) }
   }
 
   static func dueJSON(_ components: DateComponents?) -> JSONValue {

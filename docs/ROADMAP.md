@@ -5,6 +5,60 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Tune-up from real agent use (2026-12-24)
+
+Measured over 14 days of agent transcripts and the audit log.
+
+- [x] Argument errors name the field and the rule; unknown probes, services and hosts
+  list the closest names and accept a different spelling.
+- [x] An undeclared output field is dropped and logged once instead of failing the call.
+  `tools/list` no longer carries output schemas: clients cached them across deploys and
+  rejected good answers, and they were 80% of the listing. The manifest still has them.
+- [x] `sb wait land|ci|job|ask` blocks until the end with a truthful exit code, and
+  `jobs_get` takes `wait_s`. MCP `git_ci_wait` answers within the client's cutoff.
+- [x] `GET /v1/changes` lets local dashboards wait for a change instead of polling.
+  Topics so far: `home_variables` and `duet`.
+- [ ] Add change-feed topics for services, the board and media downloads.
+
+## Home interruptions (2026-12-22)
+
+- [x] Choose immediate delivery, the daily digest, or silence for each home
+  notice kind. Temperature and door-during-sleep notices always have a lane.
+- [x] Send home notices to an optional loopback webhook, with ntfy fallback.
+
+## Answer history (2026-12-21)
+
+- [x] `board_answers` counts owner answers and signed root requests per local
+  day for the Server app, with the ten newest signed requests and their results.
+- [x] Asks follow their card through a repo rename, so they can still be
+  answered or withdrawn and root results still reach the card.
+
+## Self-healing services (2026-12-19)
+
+- [x] Opt-in `monitor.auto_restart`: a confirmed outage of a `restart: true`
+  service gets up to three restarts, 15 minutes apart, through the audited
+  `ops_service_restart` path as a delegated client. Budgets follow the outage,
+  not the incident id (each restart's silence opens a new incident).
+- [x] The tunnel check probes Switchboard's own OAuth listener at its discovery
+  document with its public Host, instead of reporting "unknown" for `/`.
+
+## Roborock robot vacuum (2026-12-19)
+
+- [x] Read status, room names, maintenance, run history, and room geometry
+  through an opt-in loopback bridge. Start, pause, stop, dock, locate, or clean
+  named rooms with the existing Home control scope.
+- [x] A watcher mirrors "vacuum running" into a HomeRelay State and turns
+  robot errors, dock faults, an empty tank, finished runs and worn parts into
+  home notifications.
+
+## Duet 1.4 mirror and delivery (2026-12-13)
+
+- [x] Cortex can replace the Duet mirror, fetch queued to-dos, acknowledge
+  delivery, and look up registered app colors and icons for building projects.
+- [x] Authorized agents can read projects and open to-dos and queue additions.
+- [ ] Apply the owner policy grants and deploy with Cortex’s Duet 1.4 routes.
+  See [Duet setup](SETUP.md#duet) for scopes and tool arguments.
+
 ## HomePod and Apple TV now playing (2026-12-13)
 
 - [x] `media_airplay_now_playing` reads what each HomePod and Apple TV plays,
@@ -70,6 +124,13 @@ secret provisioning, tunnel switch or backend mutation is part of this build.
   and manual light or switch changes. A stuck detection opens a Home issue.
 - [x] A configurable person-home variable gates motion while away and journals
   dog activity. Manual room holds survive restarts and end when the person leaves.
+
+## Home journal playback (2026-12-22)
+
+- `home_day` reconstructs a local day's lamp levels, room visits and timeline
+  moments with elapsed minutes that distinguish repeated times on DST days.
+- `home_timing_replay` compares occupancy off delays against recorded visits
+  and reports where the historical delay had to be assumed.
 
 ## Home journal, rhythms and learning (2026-12-07)
 
@@ -203,7 +264,7 @@ secret provisioning, tunnel switch or backend mutation is part of this build.
   those runs.
 - [x] Native Swift 6 EventKit app, private same-UID socket, build/sign script and
   uninstalled GUI LaunchAgent template. Calendar/list discovery, 31-day native
-  reads with IDs/due dates and truthful FrameServer fallback; allowlisted
+  reads with IDs/due dates; allowlisted
   `calendar_create_event`, `reminders_add`, `reminders_complete`; local owner
   access CLI and doctor TCC reporting. Fake-socket and native validation tests.
 - [ ] Owner deployment with stable signing identity, GUI LaunchAgent installation,

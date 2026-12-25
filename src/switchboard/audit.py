@@ -85,7 +85,7 @@ def redact(value):
 
 
 def digest(value):
-    return hashlib.sha256(value.encode()).hexdigest()
+    return hashlib.sha256(value.encode("utf-8", errors="backslashreplace")).hexdigest()
 
 
 def canonical(value):

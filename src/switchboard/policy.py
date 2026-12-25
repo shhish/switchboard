@@ -134,6 +134,8 @@ class Policy:
 
     def require(self, client, capability):
         rule = self.require_scope(client, capability.scope)
+        if capability.scope == "duet:sync" and client != "cortex":
+            raise CapabilityError("scope_denied", "Duet sync requires the Cortex client")
         if capability.name == "approvals_confirm" and not rule.get(
             "trust_client_confirmation", False
         ):

@@ -138,7 +138,9 @@ class RoutineEngine:
         self.core = core
         self.clock = clock
         self.store = RoutineStore(core.storage, clock)
-        self.house = HouseState(core.storage, clock, Occupancy(self))
+        self.house = HouseState(
+            core.storage, clock, Occupancy(self), lambda: core.changes.bump("home_variables")
+        )
         self.house_index = HomeIndex(clock)
         self.house_snapshot_ready = False
         self.house_replay_before_ms = None
@@ -544,7 +546,10 @@ class RoutineEngine:
             if entry.characteristic_id == cid and 0 <= ts - entry.at <= OWN_WRITE_MS
         ]
         unattributed = via in (None, "outside", "homerelay") and not (cause or event.get("by"))
-        if value is not None:
+        # HomeRelay reports each write as it is sent. That receipt says nothing about the
+        # device, and slow lamps confirm only at a poll some 20 s later, so it leaves the
+        # pending targets for the first real observation.
+        if value is not None and origin != "write":
             match = next(
                 (entry for entry in direct if not entry.consumed and entry.value == value), None
             )
@@ -1352,6 +1357,7 @@ class RoutineEngine:
                 "The circuit breaker stopped the routine. "
                 "Owner approval is required to re-enable it.",
                 tier="digest",
+                origin="rule_changed",
             )
             await self.reload()
         self.launch_next(routine)
@@ -1769,6 +1775,7 @@ class RoutineEngine:
                 tier=step.get("tier", "normal"),
                 group=group,
                 cooldown=cooldown,
+                origin=version["routine"],
             )
             if result == "unavailable":
                 raise StepFailed("notification_unavailable", "Could not save the notification")
@@ -1804,6 +1811,8 @@ class RoutineEngine:
                     version["author"],
                     ctx,
                     toggle=step["toggle"],
+                    rooms=step.get("rooms"),
+                    only_on=step.get("only_on", False),
                     run=run,
                     version=version,
                 )
@@ -2231,8 +2240,9 @@ class RoutineEngine:
         cooldown=0,
         commit=True,
         expires_at=None,
+        origin=None,
     ):
-        kwargs = {"tier": tier, "group": group, "cooldown": cooldown}
+        kwargs = {"tier": tier, "group": group, "cooldown": cooldown, "origin": origin}
         if expires_at is not None:
             kwargs["expires_at"] = expires_at
         if not commit:
@@ -2330,8 +2340,16 @@ class RoutineEngine:
                     if step["scene"] not in model.get("scenes", {}):
                         raise Unresolved(f"No engine scene '{step['scene']}'")
                     scene, variant, targets, notes, gaps, problems = current_scene(
-                        model, step["scene"], self.index, values, self.scene_engine.elevation()
+                        model,
+                        step["scene"],
+                        self.index,
+                        values,
+                        self.scene_engine.elevation(),
+                        rooms=step.get("rooms"),
                     )
+                    only_on = step.get("only_on", False)
+                    if only_on:
+                        notes.insert(0, "Apply only if on")
                     entry.update(
                         scene=step["scene"],
                         variant=variant,
@@ -2342,7 +2360,7 @@ class RoutineEngine:
                         actions=[
                             dict(target.public(), values=fields)
                             for target in targets
-                            if (fields := eligible(target, self.index, scene))
+                            if (fields := eligible(target, self.index, scene, only_on=only_on))
                         ],
                     )
                 elif step["kind"] == "home.scene":
@@ -2637,6 +2655,27 @@ class RoutineEngine:
         self.house.store.acknowledge(event["seq"])
         await self.check_until()
 
+    def bridge_gap(self, definition, event):
+        """What a room was, for a routine, when its sensors come back from `unknown`.
+
+        An outage is a gap in what we know, not something that happened in the room. Somebody
+        walking in afterwards is an arrival, and a room found empty has been left. Still
+        `unknown` means there is nothing to act on.
+        """
+        if definition is None or definition["type"] != "occupancy":
+            return "unknown"
+        at = event.get("at") or self.clock()
+        before, since = self.house.store.before_gap(event["name"], at)
+        if before not in ("occupied", "empty"):
+            return "unknown"
+        if before != event["new"]:
+            return before
+        delay = self.house.occupancy_delay(definition)
+        if event["new"] == "occupied" and delay is not None and at - since > delay:
+            # Long enough that the room would have emptied: this is a new visit.
+            return "empty"
+        return "unknown"
+
     async def house_triggers(self, kind, name, cause, *, event=None):
         matches = [
             (routine, version, i, trigger)
@@ -2650,6 +2689,8 @@ class RoutineEngine:
             if event is not None:
                 definition = self.house.model["variables"].get(name)
                 old, new = event["old"], event["new"]
+                if old == "unknown" and "unknown" not in (trigger.get("from"), trigger.get("to")):
+                    old = self.bridge_gap(definition, event)
                 if "unknown" in (old, new) and "unknown" not in (
                     trigger.get("from"),
                     trigger.get("to"),

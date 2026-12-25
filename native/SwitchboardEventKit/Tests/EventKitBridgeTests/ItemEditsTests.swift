@@ -117,3 +117,18 @@ import Testing
   }
   #expect(ItemEdits.dueJSON(nil) == .null)
 }
+
+@Test func aTimedReminderRingsAndTheAlarmFollowsTheTime() throws {
+  let reminder = EKReminder(eventStore: EKEventStore())
+  ItemEdits.setDue(reminder, try ItemEdits.dueComponents("2026-11-01T12:00:00-05:00"))
+  let noon = ISO8601DateFormatter().date(from: "2026-11-01T12:00:00-05:00")!
+  #expect(reminder.alarms?.map(\.absoluteDate) == [noon])
+
+  ItemEdits.setDue(reminder, try ItemEdits.dueComponents("2026-11-01T13:00:00-05:00"))
+  #expect(reminder.alarms?.map(\.absoluteDate) == [noon.addingTimeInterval(3600)])
+
+  ItemEdits.setDue(reminder, try ItemEdits.dueComponents("2026-11-01"))
+  #expect((reminder.alarms ?? []).isEmpty)
+  ItemEdits.setDue(reminder, nil)
+  #expect(reminder.dueDateComponents == nil)
+}

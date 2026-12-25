@@ -5,6 +5,10 @@ import os
 import re
 from pathlib import Path
 
+from ._monitor_probe import ChildCleanup
+
+children = ChildCleanup()
+
 LAUNCHCTL = "/bin/launchctl"
 DOCKER = "/usr/local/bin/docker"
 PS = "/bin/ps"
@@ -332,6 +336,9 @@ async def run(argv, timeout_s=10, *, remote_hosts=None, physical_disks=None):
     """
     if not valid_argv(argv, remote_hosts, physical_disks=physical_disks):
         raise ValueError("Unsupported host command")
+    key = tuple(argv)
+    if children.blocked(key):
+        return -1, "", "Previous host command has not exited"
     process = None
     chunks = [bytearray(), bytearray()]
     size = 0
@@ -389,17 +396,4 @@ async def run(argv, timeout_s=10, *, remote_hosts=None, physical_disks=None):
     except (OSError, TimeoutError, ExceptionGroup):
         return -1, "", "Host command unavailable or exceeded limit"
     finally:
-        if process is not None and process.returncode is None:
-            try:
-                process.kill()
-            except ProcessLookupError:
-                pass
-
-            # Drain bounded pipe buffers after killing; Process.wait can otherwise
-            # deadlock when a StreamReader paused its transport at the high watermark.
-            async def discard(stream):
-                if stream is not None:
-                    while await stream.read(8192):
-                        pass
-
-            await asyncio.gather(discard(process.stdout), discard(process.stderr), process.wait())
+        await children.finish(key, process)

@@ -1,18 +1,16 @@
-"""Native Reminders with list-gated writes and limited FrameServer read fallback."""
+"""Native Reminders with list-gated writes."""
 
 from datetime import UTC, datetime, timedelta
 
 from ..errors import CapabilityError
 from ..memory_subjects import MemorySubject
 from ..schema import obj, string
-from .common import array, output, pick, selected
+from .common import array, output, selected
 from .eventkit_common import (
     DAYS,
     IDS,
     TIME,
     metadata,
-    native_read,
-    require_unfiltered,
     resource,
     rows,
 )
@@ -28,10 +26,10 @@ def register(registry):
         "Due reminders",
         "Apple Reminders overdue and upcoming items. Use when checking overdue and upcoming "
         "reminders. Requires reminder read access and a window up to 31 days. Returns reminders "
-        "and coverage; FrameServer fallback lacks due dates and IDs.",
+        "and coverage; it needs the authorized EventKit helper.",
         obj({"days": DAYS, "list_ids": IDS}),
         scope="reminders:read",
-        service="eventkit+frame",
+        service="eventkit",
         output_schema=output(
             reminders=array(REMINDER),
             requested_days={"type": "integer"},
@@ -50,27 +48,15 @@ def register(registry):
         }
         if "list_ids" in args:
             request["list_ids"] = args["list_ids"]
-        data = await native_read(core, "reminders", "reminders.list", request)
-        if data is not None:
-            return {
-                "status": "ok",
-                "reminders": rows(data, "reminders", REMINDER_FIELDS),
-                "requested_days": days,
-                "coverage": "EventKit covers overdue and requested due dates (up to 200 reminders)",
-                "due_dates_available": True,
-                "truncated": bool(data.get("truncated", False)),
-                **metadata(data),
-            }
-        require_unfiltered(args, "list_ids")
-        data = await core.backends.get("frame", "/api/state")
-        frame_rows = [row for row in data.get("todos", []) if row.get("source") == "reminders"]
+        data = await core.backends.eventkit.call("reminders.list", request)
         return {
             "status": "ok",
-            "reminders": [pick(row, ("id", "title", "source")) for row in frame_rows[:30]],
-            "requested_days": args.get("days", 1),
-            "coverage": "FrameServer supplies today and overdue only; no future reminders",
-            "due_dates_available": False,
-            "truncated": len(frame_rows) > 30,
+            "reminders": rows(data, "reminders", REMINDER_FIELDS),
+            "requested_days": days,
+            "coverage": "EventKit covers overdue and requested due dates (up to 200 reminders)",
+            "due_dates_available": True,
+            "truncated": bool(data.get("truncated", False)),
+            **metadata(data),
         }
 
     @registry.declare(

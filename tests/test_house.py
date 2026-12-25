@@ -94,7 +94,7 @@ def service(aid, name, kind, *chars):
 
 
 @pytest.fixture
-async def house(home, monkeypatch):  # noqa: F811
+async def house(house_clock, home, monkeypatch):  # noqa: F811
     core, fake = home
     monkeypatch.setattr(engine_module, "TICK_S", 3600)
     fake.rows += [
@@ -109,21 +109,14 @@ async def house(home, monkeypatch):  # noqa: F811
             char("sink-bri", "brightness", 10, True),
         ),
     ]
-    clock = Clock(at("2026-12-07", "10:00"))
+    clock = house_clock
     eng = core.routines
-    eng.clock = eng.store.clock = eng.index.clock = eng.house_index.clock = eng.evaluator.clock = (
-        clock
-    )
     eng.zone = eng.evaluator.zone = ZONE
     eng.evaluator.location = LOCATION
     # The engine now starts monitoring before the house model is active.
     # Refresh after the fixture adds the kitchen devices to HomeRelay.
     await until(eng.initial_snapshot.is_set)
     await eng.refresh_index()
-    # The engine ticked once with the real clock before the fake one was installed;
-    # after 8 PM that tick records today's digest as sent and moves previews a day on.
-    with eng.notifications.db:
-        eng.notifications.db.execute("DELETE FROM home_digest_state")
     return core, fake, clock
 
 

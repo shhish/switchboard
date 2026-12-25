@@ -7,7 +7,8 @@ Things 3 is the owner's task manager. Use `tasks_today`, `tasks_inbox`,
 `tasks_upcoming`, `tasks_anytime`, `tasks_search`, `tasks_list_projects` and
 `tasks_list_areas`. Use Reminders only when the user explicitly asks for it or
 wants a time-based nudge. Do not use retired ctasks or FrameServer's Things data.
-Use your client's Switchboard credential and scopes; skills do not grant access.
+Follow `switchboard-duet` when the owner names Duet or a Duet project. Use your
+client's Switchboard credential and scopes.
 
 Read before acting. Honor `truncated`; lists cap at 200 and search at 50, with
 smaller defaults. Search matches names, not notes. IDs must come from discovery;

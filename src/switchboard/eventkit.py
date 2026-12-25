@@ -3,6 +3,7 @@
 import asyncio
 import contextlib
 import json
+import math
 import os
 import stat
 from pathlib import Path
@@ -34,6 +35,22 @@ ERRORS = {
     "resource_denied": "EventKit resource is not writable or not allowlisted",
     "backend_error": "EventKit operation failed; inspect status before retrying a write",
 }
+
+
+def decode_reply(line):
+    def unique(pairs):
+        values = dict(pairs)
+        if len(values) != len(pairs):
+            raise ValueError("Duplicate JSON key")
+        return values
+
+    def finite(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("Non-finite JSON number")
+        return number
+
+    return json.loads(line, object_pairs_hook=unique, parse_constant=finite, parse_float=finite)
 
 
 class EventKit:
@@ -72,12 +89,10 @@ class EventKit:
                     json.dumps({"method": method, "args": args}, allow_nan=False).encode() + b"\n"
                 )
                 await writer.drain()
-                from .server import load_json
-
                 line = await reader.readline()
                 if not line.endswith(b"\n"):
                     raise ValueError
-                data = load_json(line)
+                data = decode_reply(line)
                 if not isinstance(data, dict) or type(data.get("ok")) is not bool:
                     raise ValueError
                 if data["ok"]:
@@ -143,7 +158,11 @@ class EventKit:
                 raise CapabilityError(self.backend + "_" + code, message)
         except CapabilityError:
             raise
-        except (OSError, TimeoutError):
+        except OSError as exc:
+            if method == "net.probe" and isinstance(exc, TimeoutError):
+                raise CapabilityError(
+                    "eventkit_timeout", "Network probe helper timed out"
+                ) from None
             raise CapabilityError(
                 "backend_down",
                 f"{self.backend}: missing or timed out; "
@@ -174,15 +193,6 @@ class EventKit:
     async def request_access(self):
         """Only the local owner CLI calls this; never exposed as a capability."""
         return await self._request("request_access", {}, 180)
-
-    async def authorized(self, entity):
-        try:
-            status = await self.call("status")
-            return status.get(entity) == "full_access"
-        except CapabilityError as exc:
-            if exc.code in {"backend_disabled", "backend_down"}:
-                return False
-            raise
 
     async def probe(self):
         try:

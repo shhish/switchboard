@@ -787,11 +787,15 @@ class HomeJournal:
             accessory_id=aid,
         )
 
-    def scene_snapshot(self, scene, since):
+    def scene_snapshot(self, scene, since, targets=None):
+        target_ids = json.dumps(sorted(targets)) if targets is not None else None
         row = self.db.execute(
             "SELECT * FROM home_journal WHERE kind='scene_snapshot' AND at>=? "
-            "AND json_extract(data, '$.scene')=? ORDER BY at DESC, id DESC LIMIT 1",
-            (since, scene),
+            "AND json_extract(data, '$.scene')=? "
+            "AND (? IS NULL OR EXISTS ("
+            "SELECT 1 FROM json_each(data, '$.values') WHERE key IN "
+            "(SELECT value FROM json_each(?)))) ORDER BY at DESC, id DESC LIMIT 1",
+            (since, scene, target_ids, target_ids),
         ).fetchone()
         return unpack(row) if row else None
 
@@ -807,6 +811,71 @@ class HomeJournal:
             self.db.execute("SELECT 1 FROM home_journal WHERE source=?", (source,)).fetchone()
             is not None
         )
+
+    def day_rows(self, start, end, now):
+        return [
+            unpack(row)
+            for row in self.db.execute(
+                """
+                WITH baseline AS (
+                    SELECT *, row_number() OVER (
+                        PARTITION BY json_extract(data,'$.accessory_id'),
+                            json_extract(data,'$.characteristic')
+                        ORDER BY at DESC,id DESC
+                    ) AS rank
+                    FROM home_journal WHERE kind='device' AND at<?
+                        AND ((
+                            json_extract(data,'$.characteristic')='on'
+                            AND lower(json_extract(data,'$.to')) IN (
+                                '0','0.0','1','1.0','on','off','true','false','yes','no')
+                        ) OR (
+                            json_extract(data,'$.characteristic')='brightness'
+                            AND json_type(data,'$.to') IN ('integer','real')
+                        ))
+                        AND json_extract(data,'$.category') IN ('lightbulb','switch')
+                )
+                SELECT id,at,kind,room,routine,context,data FROM baseline WHERE rank=1
+                UNION ALL
+                SELECT id,at,kind,room,routine,context,data FROM home_journal
+                WHERE kind IN ('device','routine','scene','false_off') AND at>=? AND at<? AND at<=?
+                UNION ALL
+                SELECT id,at,kind,room,routine,context,data FROM home_journal
+                WHERE kind='presence' AND at>? AND at<=? AND json_extract(data,'$.started')<?
+                """,
+                (min(start, now), start, end, now, start, now, iso(end)),
+            )
+        ]
+
+    def timing_rows(self, rooms, variable, start, now):
+        placeholders = ",".join("?" for _ in rooms)
+        visits = [
+            unpack(row)
+            for row in self.db.execute(
+                f"SELECT * FROM home_journal WHERE kind='presence' AND room IN ({placeholders}) "
+                "AND at>=? AND at<=?",
+                (*rooms, start, now),
+            )
+        ]
+        # Setting overrides are journaled as variable transitions. Durable
+        # house history also includes changes still waiting in the outbox.
+        changes = [
+            (row["at"], json.loads(row["value"]))
+            for row in self.db.execute(
+                """
+                SELECT at,id,data -> '$.value' AS value,0 AS priority
+                FROM home_journal
+                WHERE kind='variable' AND json_extract(data,'$.name')=? AND at<=?
+                UNION ALL
+                SELECT at,id,record -> '$.to' AS value,1 AS priority
+                FROM house_history WHERE name=? AND at<=?
+                ORDER BY at,priority,id
+                """,
+                (variable, now, variable, now),
+            )
+            if row["value"] is not None
+        ]
+        oldest = self.db.execute("SELECT min(at) FROM home_journal WHERE at<=?", (now,)).fetchone()
+        return visits, changes, oldest[0]
 
     def list(
         self,

@@ -2,8 +2,6 @@
 
 import asyncio
 import json
-import os
-import time
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -41,19 +39,6 @@ async def history_core(config, monkeypatch):
         yield core
     finally:
         await core.close()
-
-
-@pytest.fixture
-def host_zone(monkeypatch):
-    old = os.environ.get("TZ")
-    monkeypatch.setenv("TZ", "America/New_York")
-    time.tzset()
-    yield
-    if old is None:
-        monkeypatch.delenv("TZ", raising=False)
-    else:
-        monkeypatch.setenv("TZ", old)
-    time.tzset()
 
 
 def transition(core, state, at, *, name="plex", latency=5):
@@ -250,7 +235,7 @@ def test_no_data_unknown_partial_and_note_bound(history_core):
     sample(history_core, HOUR, "degraded", name="nzbget")
     sample(history_core, HOUR - 3600, "down")
     assert all(len(b["note"] or "") <= 80 for b in activity.pulse(history_core, {})["buckets"])
-    with pytest.raises(CapabilityError, match="Unknown configured probe"):
+    with pytest.raises(CapabilityError, match="Unknown probe"):
         activity.pulse(history_core, {"name": "absent"})
 
 
@@ -433,6 +418,32 @@ def test_server_wording(history_core, state, title, severity):
     assert item["title"] == title and item["severity"] == severity
 
 
+def test_disk_alerts_stay_out_of_the_feed(history_core):
+    transition(history_core, "down", HOUR, name="storage:disk-93e01b3f4959f688ac00")
+    transition(history_core, "down", HOUR, name="smart:disk-1")
+    transition(history_core, "down", HOUR)
+    events = activity.feed(history_core, {})["events"]
+    assert [e["title"] for e in events] == ["Plex went down"]
+
+
+def test_a_full_feed_drops_blips_before_real_events(history_core):
+    # Regression 2026-12-22: 200 events reached back one day, because 150 of them were
+    # outages of a few seconds and the Mac's own pressure going up and down.
+    core = history_core
+    transition(core, "down", HOUR - 7000)
+    transition(core, "up", HOUR - 6700)
+    for i in range(12):
+        transition(core, "down", HOUR - 6000 + i * 400)
+        transition(core, "up", HOUR - 5980 + i * 400)
+        transition(core, "degraded", HOUR - 5900 + i * 400)
+        transition(core, "up", HOUR - 5890 + i * 400)
+    whole = activity.feed(core, {"limit": 200})
+    assert len(whole["events"]) > 5 and not whole["truncated"]
+    tight = activity.feed(core, {"limit": 5})
+    assert [e["title"] for e in tight["events"]] == ["Plex was down for 5 minutes"]
+    assert not tight["truncated"]
+
+
 def test_since_kinds_order_limit_and_stable_ids(history_core, monkeypatch):
     core = history_core
     audit(core, "git_pr_merge", args={"repo": "project"})
@@ -491,7 +502,7 @@ async def test_scopes_schemas_and_unknown_probe(history_core):
     for tool, args in [
         ("ops_pulse", {"hours": 0}),
         ("ops_pulse", {"hours": 169}),
-        ("activity_feed", {"limit": 201}),
+        ("activity_feed", {"limit": 501}),
         ("activity_feed", {"limit": 0}),
         ("activity_feed", {"kinds": ["invalid"]}),
         ("ops_service_history", {"name": "plex", "days": 15}),

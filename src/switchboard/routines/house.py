@@ -41,8 +41,8 @@ def history_since(value):
 
 
 class HouseState:
-    def __init__(self, storage, clock, occupancies):
-        self.store = HouseStore(storage)
+    def __init__(self, storage, clock, occupancies, changed=lambda: None):
+        self.store = HouseStore(storage, changed)
         self.clock = clock
         self.occupancies = occupancies
         self.model = EMPTY_MODEL

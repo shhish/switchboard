@@ -503,7 +503,7 @@ def stub(tmp_path, name, source):
 
 
 @pytest.mark.parametrize("mode", ["ok", "empty", "failed", "timeout"])
-def test_claude_hook_json_and_failures(tmp_path, mode):
+def test_session_hook_memory_json_and_failures(tmp_path, mode):
     code = {
         "ok": 'print("Shared fact")',
         "empty": "pass",
@@ -513,10 +513,10 @@ def test_claude_hook_json_and_failures(tmp_path, mode):
     sb = stub(
         tmp_path,
         "sb",
-        'import sys\nassert sys.argv[1:] == ["--client", "claude", "memory", "brief"]\n' + code,
+        'import sys\nassert sys.argv[1:] == ["--client", "codex", "memory", "brief"]\n' + code,
     )
     result = subprocess.run(
-        ["sh", "scripts/claude-session-brief.sh"],
+        ["sh", "scripts/codex-session-brief.sh"],
         env=dict(os.environ, SWITCHBOARD_SB=str(sb)),
         capture_output=True,
         text=True,

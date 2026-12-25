@@ -8,6 +8,7 @@ import hashlib
 import json
 import secrets
 import stat
+import time
 from pathlib import Path
 
 import jsonschema
@@ -372,6 +373,30 @@ async def test_terminal_recovery_and_deadline(root_api, state):
     assert stored(api, ask)["result"] == "failed"
 
 
+async def test_status_during_submission_does_not_mark_unaccepted_job_failed(root_api, monkeypatch):
+    api, fake = root_api
+    core = api[0]
+    run = core.elevate.run
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed(*args):
+        entered.set()
+        await release.wait()
+        return await run(*args)
+
+    monkeypatch.setattr(core.elevate, "run", delayed)
+    ask = (await request(api, recipe="privacy"))["ask"]
+    submission = asyncio.create_task(answer(api, ask))
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        await core.root_actions.refresh(ask["id"])
+        assert stored(api, ask)["result"] == "running"
+        assert not any(call["op"] == "result" for call in fake["calls"])
+    finally:
+        release.set()
+        await submission
+
+
 async def test_wait_timeout_running(root_api):
     api, _ = root_api
     ask = (await request(api, recipe="privacy"))["ask"]
@@ -708,3 +733,21 @@ def test_password_box_opens_once_per_key_per_half_hour(tmp_path, monkeypatch):
     assert launched == [[str(script)]] * 3
     script.unlink()
     assert not elevate.open_setup("eeee ffff", now=5000, launch=launched.append)
+
+
+async def test_expired_root_ask_closes_itself(root_api, monkeypatch):
+    api, fake = root_api
+    core = api[0]
+    result = await call(
+        api, card="project#1", reason="Restart the daemon", steps=[["/usr/bin/true"]]
+    )
+    ask_id = result["ask"]["id"]
+    await core.board.prune_root_asks()
+    assert core.board.ask_row(ask_id)["state"] == "open"
+    later = time.time() + 8 * 86400
+    monkeypatch.setattr("switchboard.board.time.time", lambda: later)
+    await core.board.prune_root_asks()
+    row = core.board.ask_row(ask_id)
+    assert row["state"] == "withdrawn"
+    assert "expired" in json.loads(row["spec"])["action"]["message"]
+    assert not [c for c in fake["calls"] if c["op"] == "run"]

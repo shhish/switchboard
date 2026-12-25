@@ -4,7 +4,7 @@ from ..apple_notes import NOTE as APPLE_NOTE
 from ..apple_notes import SEARCH as APPLE_SEARCH
 from ..errors import CapabilityError
 from ..memory_subjects import MemorySubject
-from ..notes import NOTE, SEARCH
+from ..notes import CAPABILITY_TIMEOUT_S, NOTE, SEARCH
 from ..schema import obj, string
 from .common import output
 
@@ -23,7 +23,7 @@ def register(registry):
         ),
         scope="notes:read",
         service="notes",
-        timeout_s=20,
+        timeout_s=CAPABILITY_TIMEOUT_S,
         output_schema=output(**SEARCH["properties"]),
         memory=None,
         memory_optout="No specific backend entity; aggregate or control-plane operation",
@@ -48,7 +48,7 @@ def register(registry):
         max_result_chars=160_000,  # 20k content + 4096 path chars, allowing Unicode JSON escapes.
         scope="notes:read",
         service="notes",
-        timeout_s=20,
+        timeout_s=CAPABILITY_TIMEOUT_S,
         output_schema=output(**NOTE["properties"]),
         memory=MemorySubject("general", arg_keys=("path",), result_paths=("path", "title")),
     )

@@ -139,7 +139,10 @@ async def board_api(core, config):
             row["updated_at"] = "2026-11-19T12:00:00Z"
             return web.json_response(comment, status=201)
         if request.method == "PATCH":
-            assert set(payload) == {"state"} and payload["state"] in ("open", "closed")
+            if "title" in payload:
+                assert set(payload) == {"title"}
+            else:
+                assert set(payload) == {"state"} and payload["state"] in ("open", "closed")
             row.update(payload)
         else:
             assert request.method == "GET"
@@ -208,6 +211,25 @@ async def test_filters_and_done_recent_cap(board_api):
     )
     result = await call(board_api, "list", include_done=True, limit=1)
     assert sum(len(c["cards"]) for c in result["columns"]) == 1 and result["truncated"]
+
+
+async def test_a_long_backlog_never_hides_what_waits_or_moves(board_api):
+    # Regression 2026-12-22: 22 ideas and 78 queued cards used the whole limit, so the Server
+    # app and its widgets showed an empty Needs you, In progress and Done.
+    _, state, _ = board_api
+    columns = ["Ideas"] * 22 + ["Up next"] * 92 + ["In progress"] * 5 + ["Needs you"] * 3
+    columns += ["Done"] * 20
+    state["issues"] = {n: issue(n) for n in range(1, len(columns) + 1)}
+    state["members"] = {1000 + n: name for n, name in enumerate(columns, 1)}
+    groups = grouped(await call(board_api, "list", include_done=True, limit=100))
+    assert list(groups) == list(COLUMNS)
+    shown = {name: len(group["cards"]) for name, group in groups.items()}
+    assert shown == {"Ideas": 22, "Up next": 55, "In progress": 5, "Needs you": 3, "Done": 15}
+    assert groups["Up next"]["count"] == 92
+    groups = grouped(await call(board_api, "list", limit=8))
+    assert [len(group["cards"]) for group in groups.values()] == [0, 0, 5, 3]
+    whole = await call(board_api, "list", limit=250)
+    assert not whole["truncated"] and len(grouped(whole)["Up next"]["cards"]) == 92
 
 
 async def test_bounded_paging_and_duplicate_refusal(board_api):
@@ -606,6 +628,33 @@ async def test_read_legacy_long_title(board_api):
     assert detail["title"] == grouped(listing)["Ideas"]["cards"][0]["title"] == title
 
 
+async def test_update_renames_existing_card_and_is_safe_to_repeat(board_api):
+    _, state, calls = board_api
+    card = "project#1"
+    await call(board_api, "move", card=card, column="In progress", summary="Weekly report")
+    calls.clear()
+    title = "Weekly upkeep (12 reports)"
+    for _ in range(2):
+        result = await call(board_api, "update", card=card, title=title)
+        assert result["card"] == card and result["title"] == title
+        assert result["column"] == "In progress" and result["claimed_by"] == "codex"
+        assert result["summary"] == "Weekly report"
+    assert writes(calls) == [("PATCH", "/repos/example/project/issues/1", {"title": title}, {})]
+    assert len(state["issues"]) == 1
+    assert (await call(board_api, "card", card=card))["title"] == title
+
+
+async def test_comment_body_error_reports_actual_and_maximum(board_api):
+    args = {"card": "project#1", "body": "é" * 4000}
+    assert (await call(board_api, "comment", **args))["status"] == "ok"
+    board_api[2].clear()
+    args["body"] += "é" * 312
+    result = await call(board_api, "comment", **args)
+    assert result["error"]["code"] == "invalid_arguments"
+    assert "arguments.body is 4312 characters, limit 4000" in result["error"]["message"]
+    assert not writes(board_api[2])
+
+
 @pytest.mark.parametrize(
     "args",
     [
@@ -681,6 +730,7 @@ async def test_comment_attribution_and_last_note(board_api):
     "name,args",
     [
         ("add", {"title": "No", "repo": "project"}),
+        ("update", {"card": "project#1", "title": "No"}),
         ("move", {"card": "project#1", "column": "Done"}),
         ("comment", {"card": "project#1", "body": "No"}),
     ],
@@ -688,7 +738,7 @@ async def test_comment_attribution_and_last_note(board_api):
 async def test_allowlist_denial_before_io(board_api, name, args):
     core, _, calls = board_api
     change_policy(core.config, lambda p: p["allowlists"]["git"].update(write_repos=[]))
-    result = await call(board_api, name, **args, summary="No permission")
+    result = await call(board_api, name, **args)
     assert result["error"]["code"] == "resource_denied" and not calls
     assert not core.storage.db.execute("SELECT * FROM board_card_shapes").fetchall()
 
@@ -699,6 +749,7 @@ async def test_allowlist_denial_before_io(board_api, name, args):
         ("list", {}),
         ("card", {"card": "project#1"}),
         ("add", {"title": "No"}),
+        ("update", {"card": "project#1", "title": "No"}),
         ("move", {"card": "project#1", "column": "Done"}),
         ("comment", {"card": "project#1", "body": "No"}),
     ],
@@ -833,6 +884,7 @@ async def test_board_capability_contracts(board_api):
         "list",
         "card",
         "add",
+        "update",
         "move",
         "comment",
         "ask",
@@ -893,8 +945,9 @@ def test_session_brief_format_and_budget():
     assert "· codex" in text
 
 
+@pytest.mark.parametrize("client", ["claude", "codex"])
 @pytest.mark.parametrize("mode", ["ok", "failed", "malformed", "memory-failed", "timeout"])
-def test_session_hook_two_calls_and_independent_failures(tmp_path, mode):
+def test_session_hook_two_calls_and_independent_failures(tmp_path, mode, client):
     sb = tmp_path / "sb"
     data = json.dumps(board_brief_data())
     sb.write_text(
@@ -904,8 +957,9 @@ def test_session_hook_two_calls_and_independent_failures(tmp_path, mode):
         + f"""
 import sys, time
 args = sys.argv[1:]
-assert args[:2] == ["--client", "claude"]
+assert args[:2] == ["--client", {client!r}]
 if args[2:] == ["memory", "brief"]:
+    assert {client!r} != "claude"  # Claude Code loads its own memory index.
     if {mode!r} == "memory-failed": raise SystemExit(1)
     print("M" * 6000)
 else:
@@ -917,7 +971,7 @@ else:
     )
     sb.chmod(0o700)
     result = subprocess.run(
-        ["sh", "scripts/claude-session-brief.sh"],
+        ["sh", f"scripts/{client}-session-brief.sh"],
         env=dict(os.environ, SWITCHBOARD_SB=str(sb)),
         capture_output=True,
         text=True,
@@ -926,7 +980,9 @@ else:
     assert result.returncode == 0 and result.stderr == ""
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
     assert len(context) <= 6000
-    if mode in ("failed", "malformed", "timeout"):
+    if client == "claude":
+        assert context.startswith("Board (Slate)") and "MMM" not in context
+    elif mode in ("failed", "malformed", "timeout"):
         # The memory brief keeps the rest of the room; the failure is said, not hidden.
         assert context.startswith("M") and context.endswith("before picking up work.")
     elif mode == "memory-failed":

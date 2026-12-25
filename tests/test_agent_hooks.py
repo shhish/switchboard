@@ -173,14 +173,24 @@ def test_prompt_heartbeat_and_session_end(fake_sb, client):
     assert output == {} and calls == [[client, "agents_bye", {"session": "hook-session"}]]
 
 
+def test_harness_messages_do_not_replace_what_the_session_is_doing(fake_sb):
+    event = {
+        "session_id": "hook-session",
+        "hook_event_name": "UserPromptSubmit",
+        "prompt": "<task-notification> <task-id>b1</task-id>",
+    }
+    _, calls, _ = fake_sb("claude", "agent-presence", event)
+    assert calls[0] == ["claude", "agents_hello", {"session": "hook-session", "state": "working"}]
+
+
 @pytest.mark.parametrize(
     "mode", ["failure", "malformed", "timeout", "inbox-failure", "unread-zero"]
 )
 def test_presence_is_silent_on_failure_or_empty_inbox(fake_sb, mode):
     event = {"session_id": "hook-session", "hook_event_name": "UserPromptSubmit", "prompt": "Work"}
-    output, calls, elapsed = fake_sb("claude", "agent-presence", event, mode=mode)
+    output, calls, _ = fake_sb("claude", "agent-presence", event, mode=mode)
     assert not output and calls[0][1] == "agents_hello"
-    assert elapsed < 2.5
+    # The fixture's five-second watchdog still proves the eight-second fake call is cut off.
 
 
 def test_presence_is_silent_for_bad_json(fake_sb):

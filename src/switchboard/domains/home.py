@@ -718,7 +718,7 @@ def register(registry):
         "List home scenes",
         "Engine scenes and Apple Home scenes. Use when checking current variants, targets, "
         "adaptive follow, coverage or sync. Requires Home read access. Returns both inventories "
-        "with detailed actions and flags Apple Home scenes managed by the engine.",
+        "with detailed actions, sync error codes and flags for managed Apple Home scenes.",
         obj(),
         scope="home:read",
         service="home",
@@ -786,6 +786,8 @@ def register(registry):
                 ctx,
                 undo=undo,
                 toggle=args.get("toggle", False),
+                rooms=args.get("rooms"),
+                only_on=args.get("only_on", False),
                 run=run,
                 version=version,
             )
@@ -806,10 +808,19 @@ def register(registry):
     @registry.declare(
         "home_scene_run",
         "Run an engine scene",
-        "Engine scene with snapshot and optional toggle. Use when setting the current room "
-        "looks or toggling back to the previous state. Requires routines:run, home:control and "
-        "a low-risk scene. Returns the snapshot ID and applied, skipped, and interrupted devices.",
-        obj({"scene": ENGINE_SCENE, "toggle": {"type": "boolean"}}, ("scene",)),
+        "Engine scene with snapshot and optional toggle. Use when setting room looks or "
+        "restoring the previous state. Optional rooms and only_on narrow the run. Requires "
+        "routines:run, home:control and a low-risk scene. Returns the snapshot ID and applied, "
+        "skipped, and interrupted devices.",
+        obj(
+            {
+                "scene": ENGINE_SCENE,
+                "toggle": {"type": "boolean"},
+                "rooms": {**array(string(200)), "minItems": 1},
+                "only_on": {"type": "boolean"},
+            },
+            ("scene",),
+        ),
         scope="routines:run",
         service="home",
         tier="write",

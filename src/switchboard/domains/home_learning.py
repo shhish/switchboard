@@ -8,8 +8,16 @@ from ..errors import CapabilityError
 from ..memory import CALL_CONTEXT
 from ..routines.advisor_inputs import ADVICE_ID_OFFSET
 from ..routines.house import history_since, iso
-from ..routines.journal import KINDS
+from ..routines.journal import DAY, KINDS
 from ..routines.language import NOTIFICATION_TIERS
+from ..routines.playback import (
+    DAY_RESULT_CHARS,
+    MAX_EXAMPLES,
+    MAX_MOMENTS,
+    day_bounds,
+    day_playback,
+    timing_replay,
+)
 from ..routines.store import MODEL_RECORD
 from ..schema import obj, string
 from .common import array, output
@@ -35,6 +43,46 @@ DOG_WALK = obj(
     },
     ("id", "started", "ended", "duration_s", "confidence", "source", "note", "status"),
 )
+NUMBER = {"type": "number"}
+COUNT = {"type": "integer", "minimum": 0}
+NULLABLE_NUMBER = {"type": ["number", "null"]}
+LOCAL_DATE = {**string(10), "pattern": r"^\d{4}-\d{2}-\d{2}$"}
+PLAYBACK_LIGHT = obj(
+    {
+        "accessory_id": {"type": "string"},
+        "name": {"type": "string"},
+        "room": {"type": "string"},
+        "kind": {"type": "string", "enum": ["light", "switch"]},
+        "spans": {**array({**array(NUMBER), "minItems": 2, "maxItems": 2}), "minItems": 1},
+        "assumed": {"type": "boolean"},
+    },
+    ("accessory_id", "name", "room", "kind", "spans"),
+)
+PLAYBACK_VISIT = obj(
+    {"room": string(), "label": string(), "start": NUMBER, "end": NUMBER},
+    ("room", "label", "start", "end"),
+)
+PLAYBACK_MOMENT = obj(
+    {
+        "at": NUMBER,
+        "kind": {"type": "string", "enum": ["device", "routine", "scene", "false_off"]},
+        **{
+            key: {"type": "string"}
+            for key in ("room", "routine", "scene", "accessory", "characteristic")
+        },
+        **{key: {"type": ["string", "number", "boolean", "null"]} for key in ("from", "to")},
+        "gap_s": NUMBER,
+    },
+    ("at", "kind"),
+)
+TIMING_OPTION = obj(
+    {"value": NUMBER, "went_dark": COUNT, "extra_minutes_per_day": NUMBER},
+    ("value", "went_dark", "extra_minutes_per_day"),
+)
+TIMING_EXAMPLE = obj(
+    {"left": string(64), "back": string(64), "gap_s": NUMBER}, ("left", "back", "gap_s")
+)
+JOURNAL_MEMORY_OPTOUT = "Personal home activity stays in the home journal and learner."
 
 
 def timestamp(value, field, default):
@@ -317,7 +365,7 @@ def register(registry):
         "Vacation lighting schedule. Use when reviewing the lighting that would replay on a "
         "given local date. Requires home read access. Returns the source day, scheduled "
         "device actions and final offs.",
-        obj({"date": {**string(10), "pattern": r"^\d{4}-\d{2}-\d{2}$"}}),
+        obj({"date": LOCAL_DATE}),
         scope="home:read",
         memory=None,
         max_result_chars=500_000,
@@ -370,7 +418,7 @@ def register(registry):
         ),
         scope="home:read",
         memory=None,
-        memory_optout="Personal home activity stays in the home journal and learner.",
+        memory_optout=JOURNAL_MEMORY_OPTOUT,
         max_result_chars=500_000,
         output_schema=output(entries=array(), cursor={"type": ["string", "null"]}),
     )
@@ -417,6 +465,112 @@ def register(registry):
             "cursor": cursor if more else None,
             "limit": limit,
             "truncated": more,
+        }
+
+    @registry.declare(
+        "home_day",
+        "Play back a day at home",
+        "Home journal day playback. Use when showing a past day or today minute by minute. "
+        "Requires home read access and an optional local date (YYYY-MM-DD, defaults to today). "
+        "Returns lamp and wall-switch levels, room visits, moments and solar times in elapsed "
+        "local-day minutes.",
+        obj({"date": LOCAL_DATE}),
+        scope="home:read",
+        memory=None,
+        memory_optout=JOURNAL_MEMORY_OPTOUT,
+        max_result_chars=DAY_RESULT_CHARS,
+        output_schema=output(
+            date=LOCAL_DATE,
+            sunrise=NULLABLE_NUMBER,
+            sunset=NULLABLE_NUMBER,
+            now=NULLABLE_NUMBER,
+            day_minutes=COUNT,
+            lights=array(PLAYBACK_LIGHT),
+            visits=array(PLAYBACK_VISIT),
+            moments={**array(PLAYBACK_MOMENT), "maxItems": MAX_MOMENTS},
+        ),
+    )
+    async def home_day(core, client, args):
+        eng = engine(core)
+        now = eng.clock()
+        try:
+            day = (
+                date.fromisoformat(args["date"])
+                if "date" in args
+                else datetime.fromtimestamp(now, eng.zone).date()
+            )
+            start, end = day_bounds(day, eng.zone)
+        except (ValueError, OverflowError, OSError):
+            raise CapabilityError(
+                "invalid_arguments", "date must be a valid local calendar date"
+            ) from None
+        rows = eng.journal.day_rows(start, end, now)
+        return {
+            "status": "ok",
+            **day_playback(rows, day, now, eng.zone, eng.evaluator.location),
+        }
+
+    @registry.declare(
+        "home_timing_replay",
+        "Replay occupancy off delays",
+        "Home occupancy off-delay replay. Use when comparing lighting time after a visit. "
+        "Requires home read access and a bounded off-delay setting used by active occupancy. "
+        "Returns estimated dark gaps, added lighting time and recent examples from 1–30 days "
+        "(14 by default).",
+        obj(
+            {"variable": string(64), "days": {"type": "integer", "minimum": 1, "maximum": 30}},
+            ("variable",),
+        ),
+        scope="home:read",
+        memory=None,
+        memory_optout=JOURNAL_MEMORY_OPTOUT,
+        output_schema=output(
+            current=NUMBER,
+            min=NUMBER,
+            max=NUMBER,
+            days=NUMBER,
+            visits=COUNT,
+            assumed_visits=COUNT,
+            known_from={"type": ["number", "null"]},
+            options=array(TIMING_OPTION),
+            examples={**array(TIMING_EXAMPLE), "maxItems": MAX_EXAMPLES},
+        ),
+    )
+    async def home_timing_replay(core, client, args):
+        eng = engine(core)
+        variable = args["variable"]
+        variables = eng.house.model["variables"]
+        setting = variables.get(variable, {})
+        rooms = [
+            name
+            for name, definition in variables.items()
+            if definition["type"] == "occupancy" and definition["hold"] == {"var": variable}
+        ]
+        if not rooms or setting.get("type") != "setting" or setting.get("unit") != "duration":
+            raise CapabilityError(
+                "invalid_arguments",
+                "variable must be an off-delay setting used by active occupancy",
+            )
+        if "min" not in setting or "max" not in setting:
+            raise CapabilityError(
+                "invalid_arguments", "The off-delay setting must have model min and max values"
+            )
+        now = eng.clock()
+        start = now - args.get("days", 14) * DAY
+        rows, changes, oldest = eng.journal.timing_rows(rooms, variable, start, now)
+        return {
+            "status": "ok",
+            **timing_replay(
+                rows,
+                changes,
+                current=eng.house.value(variable),
+                minimum=setting["min"],
+                maximum=setting["max"],
+                start=start,
+                now=now,
+                oldest=oldest,
+                zone=eng.zone,
+            ),
         }
 
     @registry.declare(

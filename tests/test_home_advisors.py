@@ -884,8 +884,22 @@ async def test_door_watch_and_window_advice_use_same_worker_pass(advisors, monke
     await set_variable(core, "house_mode", "Away")
     await core.alerts.deliver_due(now=clock())
     assert sent == [
-        {"kind": "routine", "title": "Door Watch", "body": "Door unlocked", "tier": "urgent"},
-        {"kind": "routine", "title": "Window advisor", "body": "Open a window?", "tier": "normal"},
+        {
+            "kind": "routine",
+            "title": "Door Watch",
+            "body": "Door unlocked",
+            "tier": "urgent",
+            "home_kind": "door",
+            "at": clock() - 1,
+        },
+        {
+            "kind": "routine",
+            "title": "Window advisor",
+            "body": "Open a window?",
+            "tier": "normal",
+            "home_kind": "other",
+            "at": clock(),
+        },
     ]
 
 

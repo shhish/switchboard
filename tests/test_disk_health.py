@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import json
+import os
 import plistlib
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from switchboard.disk_health import (
     DiskHealth,
     label_for,
     smart_reading,
+    trash_size,
     trend,
 )
 from switchboard.errors import CapabilityError
@@ -74,8 +76,22 @@ async def disks(core, monkeypatch):
         )
 
     health.runner = runner
-    health.mounts = lambda: copy.deepcopy(mounts)
-    health.statvfs = usage
+
+    async def filesystem(name, path=None):
+        if name == "mounts":
+            return copy.deepcopy(mounts)
+        if name == "trash":
+            return 0
+        stats = usage(path)
+        return (
+            stats.f_blocks * stats.f_frsize,
+            stats.f_bfree * stats.f_frsize,
+            False,
+            health.important_free(path),
+            False,
+        )
+
+    health.filesystem = filesystem
     health.important_free = lambda path: None
     return core, health, calls, replies, mounts
 
@@ -208,8 +224,7 @@ async def test_hourly_retention_and_restart_cache(disks):
     total = health.db.execute("SELECT COUNT(*) FROM storage_samples").fetchone()[0]
     assert total <= 4 * (MAX_POINTS + 1)
     new = DiskHealth(core)
-    new.runner, new.mounts, new.statvfs = health.runner, health.mounts, health.statvfs
-    new.important_free = health.important_free
+    new.runner, new.filesystem = health.runner, health.filesystem
     count = len([c for c in calls if c[0] == hostcmd.SMARTCTL])
     await new.status(now=now + 5 * HOUR)
     assert len([c for c in calls if c[0] == hostcmd.SMARTCTL]) == count
@@ -339,13 +354,104 @@ async def test_forecast_warns_below_fill_threshold(disks):
     row = next(c for c in result["containers"] if c["container_id"] == "disk8")
     with health.db:
         health.db.execute(
-            "INSERT INTO storage_samples VALUES (?,?,?,?,?)",
-            (row["label"], 99 * 24, 99 * DAY, row["used_bytes"] - 30 * 1024**3, row["total_bytes"]),
+            "INSERT INTO storage_samples VALUES (?,?,?,?,?,?)",
+            (
+                row["label"],
+                99 * 24,
+                99 * DAY,
+                row["used_bytes"] - 30 * 1024**3,
+                row["total_bytes"],
+                0,
+            ),
         )
     result = await health.status(now=100 * DAY + 1)
     row = next(c for c in result["containers"] if c["container_id"] == "disk8")
     assert row["trend"]["days_to_full"] == 5
     assert any(a["name"] == "storage:" + row["label"] for a in result["alerts"])
+
+
+async def test_trend_ignores_trash_swing_and_pre_upgrade_raw_samples(disks):
+    _, health, _, _, _ = disks
+    filesystem = health.filesystem
+    gib = 1024**3
+    end = 100 * DAY
+    result = await health.status(now=end - 3 * DAY)
+    volume = next(c for c in result["containers"] if c["mount"] == "/Volumes/library")
+    with health.db:
+        health.db.execute("UPDATE storage_samples SET trash_bytes=NULL")
+        health.db.execute(
+            "DELETE FROM storage_samples WHERE label=? AND sampled_at>?",
+            (volume["label"], end - 3 * DAY),
+        )
+        health.db.execute(
+            "INSERT INTO storage_samples VALUES (?,?,?,?,?,?)",
+            (
+                volume["label"],
+                (end - DAY) // HOUR,
+                end - DAY,
+                960 * gib,
+                volume["total_bytes"],
+                200 * gib,
+            ),
+        )
+
+    async def sampled(name, path=None):
+        if name == "trash" and path == volume["mount"]:
+            return 10 * gib
+        return await filesystem(name, path)
+
+    health.filesystem = sampled
+    result = await health.status(now=end)
+    current = next(c for c in result["containers"] if c["label"] == volume["label"])
+    assert current["trash_bytes"] == 10 * gib
+    assert current["trend"] == {"samples": 2, "bytes_per_day": 10 * gib, "days_to_full": 23}
+    assert current["free_bytes"] == 220 * gib
+
+    # Keep the observed growth when a future Trash scan cannot be completed.
+    async def unreadable(name, path=None):
+        if name == "trash" and path == volume["mount"]:
+            return None
+        return await filesystem(name, path)
+
+    health.filesystem = unreadable
+    result = await health.status(now=end + HOUR)
+    current = next(c for c in result["containers"] if c["label"] == volume["label"])
+    assert current["trash_bytes"] is None
+    assert current["trend"] == {"samples": 2, "bytes_per_day": 10 * gib, "days_to_full": 22}
+
+
+def test_trash_size_excludes_symlinks_and_shared_inodes(tmp_path):
+    trash = tmp_path / ".Trashes" / str(os.getuid())
+    trash.mkdir(parents=True)
+    retained = tmp_path / "retained"
+    retained.write_bytes(b"bytes")
+    (trash / "link").symlink_to(retained)
+    (trash / "hardlink").hardlink_to(retained)
+    file = trash / "file"
+    file.write_bytes(b"data")
+    assert trash_size(tmp_path) == file.stat().st_blocks * 512
+
+
+def test_p2_2_trash_file_disappears_mid_scan(tmp_path, monkeypatch):
+    trash = tmp_path / ".Trashes" / str(os.getuid())
+    trash.mkdir(parents=True)
+    remaining = trash / "remain"
+    remaining.write_bytes(b"data")
+    deleted = trash / "deleted"
+    deleted.write_bytes(b"data")
+    scan = os.scandir
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def delete_after_scan(fd):
+        with scan(fd) as entries:
+            candidates = list(entries)
+            deleted.unlink(missing_ok=True)
+            yield candidates
+
+    monkeypatch.setattr(os, "scandir", delete_after_scan)
+    assert trash_size(tmp_path) == remaining.stat().st_blocks * 512
 
 
 async def test_denials_disabled_invalid_and_unavailable(disks):

@@ -10,13 +10,14 @@ import json
 import os
 import plistlib
 import re
+import stat
 import time
 from pathlib import Path
 
-from . import hostcmd, remote
+from . import _monitor_probe, hostcmd, remote
 from .domains.common import sanitize_text
 from .errors import CapabilityError
-from .mounts import important_free, mounted_volumes
+from .mounts import important_free
 
 HOUR = 3600
 RECENT_S = 10 * 60  # A sample this old is still served, then refreshed.
@@ -176,14 +177,77 @@ def trend(points, total, free, now):
     }
 
 
+def volume_usage(path):
+    usage = os.statvfs(path)
+    return (
+        usage.f_blocks * usage.f_frsize,
+        usage.f_bfree * usage.f_frsize,
+        bool(usage.f_flag & os.ST_RDONLY),
+        important_free(path),
+        (Path(path) / "Backups.backupdb").is_dir(),
+    )
+
+
+def trash_size(path):
+    """Allocated, reclaimable bytes in the service user's Trash on this volume."""
+    root = Path(path)
+    device = root.stat().st_dev
+    trash = root / ".Trashes"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        # macOS allows traversal of .Trashes without allowing its entries to be listed.
+        parent = trash.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or parent.st_dev != device:
+            return None
+        user = os.open(trash / str(os.getuid()), flags)
+    except FileNotFoundError:
+        return 0
+    try:
+
+        def count(directory):
+            total = 0
+            directories = []
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue  # Trash was emptied while the directory was being scanned.
+                    if info.st_dev != device:
+                        continue
+                    if stat.S_ISDIR(info.st_mode):
+                        directories.append(entry.name)
+                    elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        total += info.st_blocks * 512
+            for name in directories:
+                try:
+                    child = os.open(name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    continue
+                try:
+                    if os.fstat(child).st_dev == device:
+                        total += count(child)
+                finally:
+                    os.close(child)
+            return total
+
+        if os.fstat(user).st_dev != device or not os.path.samestat(parent, trash.lstat()):
+            return None
+        return count(user)
+    finally:
+        os.close(user)
+
+
+def tracks_trash(mount):
+    return mount.startswith("/Volumes/")
+
+
 class DiskHealth:
     def __init__(self, core):
         self.core = core
         self.db = core.storage.db
         self.runner = hostcmd.run
-        self.statvfs = os.statvfs
-        self.important_free = important_free
-        self.mounts = mounted_volumes
+        self.filesystem = _monitor_probe.sample_filesystem
         self.lock = asyncio.Lock()
         self.refreshing = set()
 
@@ -291,10 +355,9 @@ class DiskHealth:
         return disks, containers, volumes
 
     async def local_volumes(self, physical, infos):
-        try:
-            mounts = await asyncio.to_thread(self.mounts)
-        except (OSError, AttributeError):
-            raise CapabilityError("backend_down", "Mount discovery unavailable") from None
+        mounts = await self.filesystem("mounts")
+        if mounts is None:
+            raise CapabilityError("backend_down", "Mount discovery unavailable")
         stores = {}
         physical_ids = {}
         for disk in physical.get("AllDisksAndPartitions", [])[:64]:
@@ -342,19 +405,16 @@ class DiskHealth:
                 identity = info.get("DiskUUID") or identifier
             else:
                 continue
-            try:
-                usage = await asyncio.to_thread(self.statvfs, path)
-            except OSError:
-                raise CapabilityError("backend_down", "Mounted disk usage unavailable") from None
+            usage = await self.filesystem("usage", path)
+            if usage is None:
+                continue
             # f_bfree is shared container free on APFS; f_bavail can be reduced by
             # volume quotas. No summing of per-volume used blocks.
-            total = usage.f_blocks * usage.f_frsize
-            free = usage.f_bfree * usage.f_frsize
-            if not 0 < total < 10**20 or not 0 <= free <= total or usage.f_flag & os.ST_RDONLY:
+            total, free, readonly, available, time_machine = usage
+            if not 0 < total < 10**20 or not 0 <= free <= total or readonly:
                 continue
             # macOS frees purgeable space (Time Machine local snapshots, caches) on
             # demand, so judge fill on what it reports as available for important use.
-            available = await asyncio.to_thread(self.important_free, path)
             purgeable = 0
             if isinstance(available, int) and free < available <= total:
                 purgeable, free = available - free, available
@@ -363,7 +423,7 @@ class DiskHealth:
             role = "data" if path == "/System/Volumes/Data" else None
             # Legacy Time Machine destinations have this marker. APFS destinations
             # without a discoverable role remain unknown rather than inferred by name.
-            if await asyncio.to_thread((Path(path) / "Backups.backupdb").is_dir):
+            if time_machine:
                 role = "time_machine"
             row = {
                 "id": identifier,
@@ -381,6 +441,8 @@ class DiskHealth:
                 "used_percent": round(100 * (total - free) / total, 2),
                 "shares_space_with": [],
             }
+            if tracks_trash(path):
+                row["trash_bytes"] = await self.filesystem("trash", path)
             volumes.append(row)
             if label not in containers or path == "/System/Volumes/Data":
                 containers[label] = {**row, "id": container or identifier}
@@ -404,14 +466,32 @@ class DiskHealth:
                 for v in volumes
                 if v["label"] == row["label"] and v["mount"] != row["mount"]
             ]
+            trash = [
+                v["trash_bytes"]
+                for v in volumes
+                if v["label"] == row["label"] and "trash_bytes" in v
+            ]
+            if trash:
+                row["trash_bytes"] = (
+                    min(row["used_bytes"], sum(trash)) if None not in trash else None
+                )
         return list(containers.values())[:128], volumes[:128]
 
     def sample(self, containers, now):
         with self.db:
             for row in containers:
                 self.db.execute(
-                    "INSERT OR IGNORE INTO storage_samples VALUES (?, ?, ?, ?, ?)",
-                    (row["label"], int(now // HOUR), now, row["used_bytes"], row["total_bytes"]),
+                    "INSERT OR IGNORE INTO storage_samples "
+                    "(label, bucket, sampled_at, used_bytes, total_bytes, trash_bytes) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        row["label"],
+                        int(now // HOUR),
+                        now,
+                        row["used_bytes"],
+                        row["total_bytes"],
+                        row.get("trash_bytes"),
+                    ),
                 )
             self.db.execute("DELETE FROM storage_samples WHERE sampled_at<?", (now - 35 * DAY,))
             self.db.execute(
@@ -577,12 +657,17 @@ class DiskHealth:
             )
             self.sample(containers, now)
             for row in containers:
+                track = "trash_bytes" in row
                 points = self.db.execute(
-                    "SELECT sampled_at, used_bytes FROM storage_samples "
-                    "WHERE label=? AND sampled_at>=? AND total_bytes=? ORDER BY sampled_at",
-                    (row["label"], now - 7 * DAY, row["total_bytes"]),
+                    "SELECT sampled_at, used_bytes - COALESCE(trash_bytes, 0) FROM storage_samples "
+                    "WHERE label=? AND sampled_at>=? AND total_bytes=? "
+                    "AND (?=0 OR trash_bytes IS NOT NULL) ORDER BY sampled_at",
+                    (row["label"], now - 7 * DAY, row["total_bytes"], int(track)),
                 ).fetchall()
-                row["trend"] = trend(points, row["total_bytes"], row["free_bytes"], now)
+                free = row["free_bytes"] + (row.get("trash_bytes") or 0)
+                # Earlier adjusted samples still measure growth if today's Trash
+                # scan fails. Use measured free space until reclaimable bytes return.
+                row["trend"] = trend(points, row["total_bytes"], free, now)
             payload = {"disks": disks, "containers": containers, "volumes": volumes}
             with self.db:
                 self.db.execute(

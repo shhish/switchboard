@@ -212,3 +212,14 @@ async def test_battery_flag_is_independent_of_percentage(issues):
     await eng.tick()
     assert eng.issues.list("resolved", 10)[0][0]["kind"] == "battery"
     assert len(notices) == 1
+
+
+@pytest.mark.parametrize("kind", ["front_door_unlocked", "lights_left_on", "added_later"])
+async def test_every_detected_kind_can_be_listed(issues, kind):
+    core, now, _ = issues
+    eng = core.routines
+    with eng.issues.db:
+        eng.issues.observe(kind, "thing", True, now[0], "Title", "Detail", None, None)
+    result = await core.call("claude", "home_issues", {})
+    assert result["status"] == "ok", result
+    assert [item["kind"] for item in result["issues"]] == [kind]

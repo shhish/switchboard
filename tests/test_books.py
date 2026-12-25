@@ -122,7 +122,7 @@ def assert_envelope(core, tool, result, outcome="ok"):
     assert result["outcome"] == outcome
     assert result["source"] == "lazylibrarian"
     assert datetime.fromisoformat(result["as_of"]).utcoffset() == UTC.utcoffset(None)
-    schema = core.registry.capabilities[tool].tool()["outputSchema"]
+    schema = core.registry.capabilities[tool].advertised_output_schema()
     validate(result, schema)
     jsonschema.Draft202012Validator(schema).validate(result)
 
@@ -292,7 +292,7 @@ async def test_request_scope_hidden_and_direct_denied(ll):
 @pytest.mark.parametrize("tool", ["books_request", "books_status"])
 async def test_invalid_ids_rejected_by_schema(ll, book_id, tool):
     core, _, calls = ll
-    with pytest.raises(CapabilityError, match="schema constraint"):
+    with pytest.raises(CapabilityError, match="Invalid arguments"):
         validate({"book_id": book_id}, core.registry.capabilities[tool].input_schema)
     result = await core.call("dot", tool, {"book_id": book_id})
     assert result["error"]["code"] == "invalid_arguments"
@@ -332,7 +332,7 @@ async def test_request_add_not_found(ll):
     result = await core.call("dot", "books_request", {"book_id": BOOK["BookID"]})
     assert result["error"]["code"] == result["outcome"] == "not_found"
     jsonschema.Draft202012Validator(
-        core.registry.capabilities["books_request"].tool()["outputSchema"]
+        core.registry.capabilities["books_request"].advertised_output_schema()
     ).validate(result)
     assert commands(calls) == ["getAllBooks", "addBook", "getAllBooks"]
 
@@ -450,7 +450,7 @@ async def test_backend_down_envelope(ll, monkeypatch, tool):
     assert result["outcome"] == "unavailable"
     assert result["error"]["code"] == "backend_down" and result["error"]["retryable"] is True
     jsonschema.Draft202012Validator(
-        core.registry.capabilities[tool].tool()["outputSchema"]
+        core.registry.capabilities[tool].advertised_output_schema()
     ).validate(result)
 
 

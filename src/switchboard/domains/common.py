@@ -107,18 +107,23 @@ def sanitize_text(value, limit=300):
     return " ".join(value.split())[:limit]
 
 
-def sanitize_external(value, field=""):
+def sanitize_external(value, field="", *, verbatim_fields=frozenset()):
+    if field in verbatim_fields:
+        return value
     if isinstance(value, dict):
         if field == "action" and value.get("type") == "approve_routine":
             return {
                 key: sanitize_text(item, 20_000)
                 if key == "summary"
-                else sanitize_external(item, key)
+                else sanitize_external(item, key, verbatim_fields=verbatim_fields)
                 for key, item in value.items()
             }
-        return {key: sanitize_external(item, key) for key, item in value.items()}
+        return {
+            key: sanitize_external(item, key, verbatim_fields=verbatim_fields)
+            for key, item in value.items()
+        }
     if isinstance(value, list):
-        return [sanitize_external(item, field) for item in value]
+        return [sanitize_external(item, field, verbatim_fields=verbatim_fields) for item in value]
     if isinstance(value, str):
         limit = TEXT_LIMITS.get(field)
         if field in {"genres", "tags", "names", "areas", "default_name"}:
@@ -128,9 +133,9 @@ def sanitize_external(value, field=""):
     return value
 
 
-def result_envelope(value, *, source="switchboard", arguments=None):
+def result_envelope(value, *, source="switchboard", arguments=None, verbatim_fields=frozenset()):
     """One public result contract for all local tools, including early approvals."""
-    result = sanitize_external(value)
+    result = sanitize_external(value, verbatim_fields=verbatim_fields)
     result["outcome"] = STATUS_OUTCOMES.get(result.get("status"), "ok")
     observed = result.get("checked_at")
     if type(result.get("generated_at")) in (int, float):
@@ -147,6 +152,8 @@ def result_envelope(value, *, source="switchboard", arguments=None):
 def result_schema(schema, *, takes_limit=False):
     """Refine existing domain fields with the shared, closed success envelope."""
     properties = {**schema.get("properties", {}), **ENVELOPE}
+    if "as_of" in schema.get("properties", {}):
+        properties["as_of"] = {**ENVELOPE["as_of"], **schema["properties"]["as_of"]}
     properties.setdefault("status", {"type": "string"})
     required = list(dict.fromkeys([*schema.get("required", ()), "status", *ENVELOPE]))
     if any(prop.get("type") == "array" for prop in properties.values()):

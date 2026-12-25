@@ -8,6 +8,11 @@ from .eventkit import EventKit
 from .remote import project
 from .schema import obj, string
 
+# The signed helper has its own 20-second execution deadline. Allow its structured
+# error to cross the socket before the transport and Core deadlines expire.
+TRANSPORT_TIMEOUT_S = 23
+CAPABILITY_TIMEOUT_S = TRANSPORT_TIMEOUT_S + 2
+
 PATH = string(4096)
 SUMMARY = obj(
     {
@@ -87,7 +92,7 @@ def excluded(path, prefixes):
 
 
 class Notes(EventKit):
-    def __init__(self, config, timeout=20):
+    def __init__(self, config, timeout=TRANSPORT_TIMEOUT_S):
         super().__init__(config, timeout, backend="notes")
 
     async def call(self, method, args=None):

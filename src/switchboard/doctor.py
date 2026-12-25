@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from . import hostcmd, remote
 from .auth import CLIENTS, Tokens
 from .errors import CapabilityError
-from .monitor import heartbeat_status
+from .monitor import cycle_stale, cycle_timeout, heartbeat_status, last_cycle_at
 
 
 def mode_check(path, mode):
@@ -85,10 +85,11 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
     from .alerts import AlertDelivery
 
     last_cycle = None
+    now = time.time()
     heartbeat = heartbeat_status(config)
     if monitor is not None:
-        last_cycle = monitor.status()["last_cycle_at"]
-        heartbeat = heartbeat_status(config, monitor.db)
+        age, stale = monitor.cycle_health(now)
+        heartbeat = heartbeat_status(config, monitor.db, now=now, stale=stale)
         checks["audit_chain"] = audit_chain(monitor.db)
         from .memory import doctor as memory_doctor
 
@@ -97,40 +98,37 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
         try:
             path = config.state_dir / "state.sqlite3"
             with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
-                row = db.execute(
-                    "SELECT value FROM monitor_meta WHERE key='last_cycle_at'"
-                ).fetchone()
                 checks["public"] = public_doctor(config, db)
-                last_cycle = row[0] if row else None
-                heartbeat = heartbeat_status(config, db)
+                last_cycle = last_cycle_at(db)
+                heartbeat = heartbeat_status(config, db, now=now)
                 checks["audit_chain"] = audit_chain(db)
                 from .memory import doctor as memory_doctor
 
                 checks["memory"] = memory_doctor(db)
         except (OSError, ValueError, sqlite3.Error):
             pass
-    age = max(0, time.time() - last_cycle) if last_cycle is not None else None
+        age = max(0, now - last_cycle) if last_cycle is not None else None
+        stale = cycle_stale(config, last_cycle, now)
     enabled = config.monitor["enabled"]
     checks["monitor"] = {
-        "status": "degraded"
-        if enabled and (age is None or age > 3 * config.monitor["interval_s"])
-        else "ok",
+        "status": "degraded" if stale else "ok",
         "enabled": enabled,
         "last_cycle_age_s": age,
     }
-    heartbeat_age = time.time() - heartbeat["last_at"] if heartbeat["last_at"] is not None else None
+    heartbeat_age = now - heartbeat["last_at"] if heartbeat["last_at"] is not None else None
+    if monitor is not None and monitor.heartbeat_clock is not None:
+        heartbeat_age = monitor.clock() - monitor.heartbeat_clock
+    recent = (
+        heartbeat["last_ok"]
+        and heartbeat_age is not None
+        and (0 <= heartbeat_age < cycle_timeout(config))
+    )
     checks["heartbeat"] = {
-        "status": "disabled"
-        if not heartbeat["configured"]
-        else (
-            "ok"
-            if heartbeat["last_ok"] and heartbeat_age is not None and 0 <= heartbeat_age < 300
-            else "degraded"
-        ),
+        "status": "disabled" if not heartbeat["configured"] else "ok" if recent else "degraded",
         "reason": "not configured"
         if not heartbeat["configured"]
         else "recent success"
-        if (heartbeat["last_ok"] and heartbeat_age is not None and 0 <= heartbeat_age < 300)
+        if recent
         else "no recent successful heartbeat",
     }
 
@@ -213,7 +211,6 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
         "backends": backends_status,
         "upstreams": {"orb": orb_status},
         "limitations": [
-            "FrameServer cannot prove TCC grants from an empty events/todos response",
             "Orb cards notify only; use owner CLI or trusted client to resolve",
             "HomeRelay scene contents are hidden; sensitive scene targets cannot be detected",
         ],

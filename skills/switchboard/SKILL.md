@@ -1,6 +1,6 @@
 ---
 name: switchboard
-description: Use shared Switchboard capabilities for local service health, media, Home, calendar, reminders, Things tasks, approvals and jobs on the owner's Mac mini.
+description: Use shared Switchboard capabilities for local service health, media, Home, calendar, reminders, Things and Duet tasks, approvals and jobs on the owner's Mac mini.
 ---
 
 Switchboard is the loopback capability core shared by every agent. Use its named
@@ -13,8 +13,9 @@ working under a client's policy. Never read or print bearer credentials.
 owner's `probes` list in config.yaml to add services: each entry has a unique
 `name`, a literal loopback or RFC1918 HTTP/HTTPS `url`, optional `group` and
 `tls_verify` (default true; false only on loopback). No credentials or custom
-headers are supported. Probes run concurrently with a 3-second timeout and share
-a 15-second cache. A slow, disk-backed loopback app may set `timeout_s` (1-30) and
+headers are supported. Probes share a 15-second cache. Direct HTTP probes default
+to 3 seconds. LAN probes get their own deadline after a helper slot opens.
+A slow, disk-backed loopback app may set `timeout_s` (1-30) and
 `failures_before_alert` (1-10) on its own entry instead of being paged on stalls.
 Probes that only time out need `monitor.slow_failures_before_alert` cycles (default
 10) before a page, since that is usually a stalled Mac rather than a dead service. Any HTTP response below 500 counts as `up`, including 401/403;
@@ -47,7 +48,7 @@ ten minutes and capped at 100 of each. `ops_brew_refresh` (`ops:restart`) runs o
 one named formula/cask (900-second timeout), refusing held packages (`brew_held`)
 and major upgrades (`brew_major`). Use `ops_brew_upgrade_held` for either: each
 package needs its own exact owner approval. Never substitute a bulk upgrade.
-Refresh and upgrade return jobs; poll `jobs_get` until terminal. Refresh's result
+Refresh and upgrade return jobs; wait with `jobs_get {job_id, wait_s: 50}` until terminal. Refresh's result
 is the new inventory; upgrade's result has before/after versions, with after
 inferred from successful upgrade and absence from fresh outdated inventory.
 Missing/ambiguous packages or incomplete verification are refused. Homebrew's
@@ -90,12 +91,14 @@ recovery notices. It appears in `ops_alerts_status` incidents and accepts
 `ops_alerts_silence {"probe": "host-pressure", "minutes": 15, "reason": "build maintenance"}`.
 
 The built-in `privacy-prompts` probe checks `monitor.privacy_volumes` every five
-minutes. Each configured volume root is scanned by a fresh child with a 20-second
-timeout; the monitor keeps running while it waits. Timeout or EINTR means wedged;
-EPERM/EACCES means denied, never wedged; unmounted paths are skipped. Any wedge is
-degraded; at least one readable volume with no wedges is up; no judged volume is
-unknown. Three consecutive fresh wedged samples page the owner (roughly fifteen
-minutes to detect). Cached readings never count toward the streak. Unknown breaks
+minutes. A fresh child reads a file byte with a 30-second deadline for each volume.
+EINTR is a wedge sample. A deadline or unavailable sample is unknown, EPERM/EACCES
+is denied, and unmounted paths are skipped. If configured on loopback port 32400,
+Plex also reads one byte with a Range request on catalogued files on these volumes.
+Three distinct Plex 404s in the same sample count as a wedge. Discovery or playback
+timeouts and an isolated 404 are inconclusive. An observed wedge is degraded.
+An observed readable file with no wedge is up. Three consecutive fresh wedged samples
+page the owner. Cached readings never count toward the streak. Unknown breaks
 the streak without claiming recovery; working reads send one recovery notice.
 `monitor.privacy_log_detail` optionally adds unified-log watchdog counts to the
 message, with no effect on health. Zero log lines does not rule out a privacy wedge.
@@ -114,7 +117,7 @@ Don't tell the owner to answer a privacy prompt without seeing one.
 Use `ops_service_restart` with `service` and a short `reason` for explicitly
 restartable launchd/docker/remote entries (`ops:restart`). It silences the linked probe
 automatically for ten minutes without using the agent silence quota, enforces a
-durable ten-minute cooldown, and returns a job. Poll `jobs_get` and inspect
+durable ten-minute cooldown, and returns a job. Wait with `jobs_get` (`wait_s: 50`) and inspect
 `result.recovered`; acceptance does not mean recovery. Switchboard itself is excluded.
 
 For the Raspberry Pi, the same `ops_service_*` tools use configured service names
@@ -174,6 +177,11 @@ container references; the host command allowlist never accepts synthesized IDs.
 `role` is `time_machine` when a legacy backup directory is detectable, `data` for
 the internal Data mount, otherwise null (especially APFS backup roles).
 
+External-volume `trash_bytes` measures reclaimable allocation in the service
+user's Trash. Growth trends exclude measured Trash and `days_to_full` includes it
+in reclaimable headroom. If a Trash scan is unavailable, the trend can use earlier
+adjusted samples and current free space.
+
 SMART `passed: null` is unknown, never a pass. `standby` means a sleeping drive
 was left asleep; `disabled` needs the owner to review and run
 `scripts/owner-enable-smart.sh`. Agents must never run that script. `unsupported`
@@ -202,13 +210,16 @@ Before any planned restart of a monitored service, call `ops_alerts_silence`
 with its configured probe name, 1–240 minutes and a short maintenance reason.
 Use `probe: "all"` for host-wide maintenance. Call `ops_alerts_unsilence` afterwards;
 removing `all` leaves individual silences in place. Both need `ops:silence`.
+`ops_alerts_status.probes` lists names accepted by the silence tools.
 `ops_alerts_status` lists active silences with expiry, reason and creating client.
 Silences suppress down/reminder notices while tracking state. An outage still
 present at expiry alerts fresh; recovery still sends if an earlier alert was delivered.
 
 Continuous monitoring is opt-in via `monitor.enabled`. It refreshes probes outside
 the dashboard cache, persists incident state and queues ntfy/email alerts with
-retries. `ops_alerts_status` shows cycle age, incidents and delivery backlog;
+retries. `ops_alerts_status` shows `last_cycle_at`, `cycle_stale`, incidents and delivery backlog.
+The `monitor-cycle` probe alerts after five overdue intervals, with grace after a
+restart or a detected sleep/wake clock jump.
 `ops_alerts_test` queues test notices and needs `ops:admin` (owner only in example
 policy). Queued does not mean delivered. Doctor checks channel files without
 sending anything. Per-probe `alert: false` opts out; unknown status freezes counters.
@@ -218,12 +229,12 @@ cycle through the enabled EventKit helper. The owner provisions an owned regular
 0600 file containing one HTTP(S) URL with a literal RFC1918 IPv4 address, a path
 at most 200 encoded characters, and no query, fragment, whitespace or userinfo.
 `ops_alerts_status.heartbeat` reports configured, last_ok and last_at; doctor checks
-for a successful ping in the last five minutes. Failures do not interrupt monitoring.
+for a successful ping within five monitor intervals. Failures do not interrupt monitoring.
 Never print the URL, pass it as a tool argument, or put it in logs or an issue.
 
 RFC1918 probes use the signed Switchboard EventKit helper when enabled; loopback
-stays direct. A missing helper or privacy denial returns `unknown` / `local network
-permission needed`, never a device-down alert. Only the local owner may run
+stays direct. A missing helper returns `unknown` with an unavailable reason. A privacy
+denial returns `unknown` with the reason `local network permission needed`. Only the local owner may run
 `sb net request-access` while able to answer the prompt. Keep the existing app
 name, bundle ID and signing identity. See docs/SETUP.md "Monitoring and results" for private
 0600 secret-file provisioning; never display topic URLs or SMTP credentials.
@@ -273,7 +284,7 @@ actual human confirmation collected by its harness, and only its own grant.
 Changed args, denied/expired grants and reused grants are rejected.
 Orb cards currently notify only; a card answer is not an implemented grant.
 
-When a result contains `job_id`, poll `jobs_get` until succeeded, failed or
+When a result contains `job_id`, wait with `jobs_get {job_id, wait_s: 50}` until succeeded, failed or
 cancelled. A queued/running handle is not success. Use `jobs_cancel` only when
 cancellation is intended; future remote cancellation may require upstream support.
 
@@ -283,9 +294,10 @@ event IDs and due dates are limited; honor the returned coverage notes. Finance,
 raw commands, credentials and device administration are outside Switchboard.
 
 Use Things for the owner's to-dos and projects; ctasks is retired. Follow
-`switchboard-tasks` for `tasks.*` discovery, Inbox defaults, date clarification,
-policy-gated adds, edits and single-item completion. Use Reminders only when
-explicitly requested or for time-based nudges. Never mass-complete Things tasks.
+`switchboard-tasks` for `tasks_*` discovery, Inbox defaults, date clarification,
+policy-gated adds, edits and single-item completion. Follow `switchboard-duet`
+for `duet_*` when the owner names Duet or a Duet project. Use Reminders only
+when explicitly requested or for time-based nudges. Never mass-complete Things tasks.
 
 For calendar/reminder work, confirm date, time and timezone with the user when
 ambiguous, including daylight-saving transitions and all-day boundaries. Prefer
@@ -352,6 +364,16 @@ If you can edit code (Claude Code, Codex, agy), check `switchboard_list_issues`
 (`~/workspace/projects/repos/switchboard`). Fix what you can. Follow
 `AGENTS.md` (branch → PR → CI → merge → `scripts/deploy.sh`), then close the
 issue with `switchboard_close_issue`, saying what changed.
+
+For oldest-first triage, use `sb --client codex issues list --order oldest --limit 20`.
+Lists default to open issues, newest first, with 50 per page. Filter with `--status`
+(`open`, `closed`, `all`), `--client` (reporter when placed after `issues list`),
+`--capability` or `--kind`. `--limit` accepts 1–100. Pass the returned `next` as
+`--after` with the same order and filters until `next` is null. `total` counts all
+matching rows and `truncated` means another page is available. The tool takes the
+same argument names. An open report deduplicates by title and capability. Each
+client can create 25 new reports per rolling 24 hours. If a new report hits the
+limit, submit it again at the UTC time shown in the error.
 
 Local tool names use underscores (for example, `ops_health`). Keep using domain
 `status` for workflow details; `outcome` normalizes success, acceptance, ambiguity,

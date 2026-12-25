@@ -4,7 +4,7 @@ import asyncio
 import os
 import re
 
-from . import hostcmd
+from . import _monitor_probe, hostcmd
 
 KERNEL_PRESSURE = "kern.memorystatus_vm_pressure_level"
 # A memory governor's status file (capacity.governor_file), set by Core. When it is
@@ -34,7 +34,7 @@ def governor():
     return level, status.get("signals", {})
 
 
-def reading(kernel, load_averages, cpu_count, swap):
+def reading(kernel, load_averages, cpu_count, swap, *, include_reason=False, use_governor=True):
     kernel_level = int(kernel.strip()) if kernel.strip() in {"1", "2", "4"} else None
     load_per_core = load_averages[0] / cpu_count if load_averages and cpu_count else None
     swap_mb = {
@@ -48,21 +48,27 @@ def reading(kernel, load_averages, cpu_count, swap):
         if swap_mb.get("total") == 0
         else None
     )
+    sample = governor() if use_governor else None
+    level, reason = severity(kernel_level, load_per_core, sample=sample)
     result = {
-        "level": severity(kernel_level, load_per_core)[0],
+        "level": level,
         "kernel_level": kernel_level,
         "load_per_core": load_per_core,
         "swap_used_pct": swap_used_pct,
     }
-    if (sample := governor()) is not None:
+    if include_reason:
+        result["reason"] = reason
+    if sample is not None:
         result["source"] = "governor"
         result["memorystatus_level"] = sample[1].get("memorystatus_level")
         result["paging_per_s"] = sample[1].get("paging_per_s")
     return result
 
 
-def severity(kernel_level, load_per_core):
-    if (sample := governor()) is not None:
+def severity(kernel_level, load_per_core, *, sample=...):
+    if sample is ...:
+        sample = governor()
+    if sample is not None:
         level = sample[0]
         return level, None if level == "ok" else f"governor_{level}"
     # Without a governor: evaluate both critical conditions before warnings; swap never
@@ -81,6 +87,26 @@ def severity(kernel_level, load_per_core):
 
 
 async def sample():
+    if GOVERNOR_FILE is None:
+        return await sample_local(include_reason=True)
+    # The configured governor file may live on a volume stalled in the kernel.
+    return await _monitor_probe.run("pressure", str(GOVERNOR_FILE), timeout_s=14)
+
+
+async def snapshot(kernel, load, cpus, swap):
+    if GOVERNOR_FILE is not None:
+        try:
+            data = await _monitor_probe.run(
+                "pressure-reading", [str(GOVERNOR_FILE), [kernel, load, cpus, swap]], timeout_s=5
+            )
+            if data is not None:
+                return data
+        except (TimeoutError, OSError, ValueError):
+            pass
+    return reading(kernel, load, cpus, swap, use_governor=False)
+
+
+async def sample_local(*, include_reason=False):
     results = await asyncio.gather(
         hostcmd.run([hostcmd.SYSCTL, "-n", KERNEL_PRESSURE]),
         hostcmd.run([hostcmd.SYSCTL, "-n", "vm.swapusage"]),
@@ -90,4 +116,4 @@ async def sample():
         load = os.getloadavg()
     except OSError:
         load = ()
-    return reading(kernel, load, os.cpu_count(), swap)
+    return reading(kernel, load, os.cpu_count(), swap, include_reason=include_reason)

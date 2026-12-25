@@ -13,6 +13,7 @@ from .auth import CLIENTS, Tokens, create_token, read_token
 from .client_timeout import DEFAULT_TIMEOUT_S, request_timeout_s
 from .config import Config
 from .domains import build_registry
+from .domains.feedback import KINDS, ORDERS, STATUS
 from .errors import CapabilityError
 from .policy import Policy
 from .server import load_json
@@ -64,11 +65,30 @@ def parser():
     audit.add_parser("verify")
     jobs = sub.add_parser("jobs")
     jobs.add_argument("--limit", type=int, default=20)
+    waits = sub.add_parser(
+        "wait", help="block until it ends: exit 0 good, 1 failed, 75 timed out"
+    ).add_subparsers(dest="kind", required=True)
+    for kind, fields, about in (
+        ("land", ("repo", "number"), "land a pull request and wait for the merge"),
+        ("ci", ("repo", "ref"), "CI on a pull request number, branch or commit"),
+        ("job", ("job_id",), "a background job"),
+        ("ask", ("ask_id",), "the owner's answer to an ask"),
+    ):
+        waiter = waits.add_parser(kind, help=about)
+        for name in fields:
+            waiter.add_argument(name, type=int if name == "number" else str)
+        waiter.add_argument("--timeout", type=int, default=3600, help="seconds (default 3600)")
     issues = sub.add_parser("issues").add_subparsers(dest="action", required=True)
     issues_list = issues.add_parser("list")
-    issues_list.add_argument("--status", choices=("open", "closed", "all"), default="open")
+    issues_list.add_argument("--status", choices=STATUS, default="open")
+    issues_list.add_argument("--order", choices=ORDERS, help="default: newest")
+    issues_list.add_argument("--limit", type=int, help="page size, 1–100 (default: 50)")
+    issues_list.add_argument("--after", help="next cursor from the previous page")
+    issues_list.add_argument("--client", dest="issue_client", help="filter by reporting client")
+    issues_list.add_argument("--capability")
+    issues_list.add_argument("--kind", choices=KINDS)
     issues_add = issues.add_parser("add")
-    issues_add.add_argument("--kind", choices=("bug", "improvement", "missing_capability", "ops"))
+    issues_add.add_argument("--kind", choices=KINDS)
     issues_add.add_argument("--capability")
     issues_add.add_argument("title")
     issues_add.add_argument("details")
@@ -229,7 +249,22 @@ async def execute(args, config):
         return await request(config, client, "GET", f"/v1/audit?limit={args.limit}")
     if args.command == "issues":
         name, body = {
-            "list": ("switchboard_list_issues", lambda: {"status": args.status}),
+            "list": (
+                "switchboard_list_issues",
+                lambda: {
+                    key: value
+                    for key, value in {
+                        "status": args.status,
+                        "order": args.order,
+                        "limit": args.limit,
+                        "after": args.after,
+                        "client": args.issue_client,
+                        "capability": args.capability,
+                        "kind": args.kind,
+                    }.items()
+                    if value is not None
+                },
+            ),
             "add": (
                 "switchboard_report_issue",
                 lambda: {
@@ -288,6 +323,15 @@ def main():
                     config.token_dir / f"{args.stdio_client}.token",
                 )
             )
+        if args.command == "wait":
+            from .wait import wait
+
+            async def call(name, arguments):
+                return await request(config, args.client, "POST", "/v1/call/" + name, arguments)
+
+            code, result = asyncio.run(wait(args, call))
+            print(json.dumps(result, ensure_ascii=False, allow_nan=False))
+            return code
         if args.command == "token":
             if args.action == "create":
                 path = create_token(config.token_dir, args.name)

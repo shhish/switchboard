@@ -166,8 +166,8 @@ def register(registry):
         "Configured service status",
         "Configured service runtime and process status. Use when diagnosing one or all "
         "configured services. Requires ops:diagnose. Returns runtime, process metrics, probe "
-        "state and silence. Apps use launchctl list application.<bundle id>. labels. Remote "
-        "status batches once per configured host; failed commands report unknown per service.",
+        "state and silence. Apps use launchctl bundle labels, with a process fallback for Plex. "
+        "Remote status batches once per configured host. Failed lookups report unknown.",
         obj({"service": SERVICE_NAME}),
         scope="ops:diagnose",
         timeout_s=30,
@@ -217,7 +217,8 @@ def register(registry):
         "Mac and remote host resources and Mac pressure. Use when diagnosing resources or "
         "checking before builds/QA. Requires ops:diagnose. Returns load, uptime, top eight "
         "CPU/RSS processes (basenames only) and Mac pressure: busy at kernel 2 or load/core >4, "
-        "critical at kernel 4 or load/core >10; swap is informational, missing readings null.",
+        "critical at kernel 4 or load/core >10. Swap is informational. Missing pressure "
+        "readings are null; disk scan failures appear in unavailable.",
         obj({"host": SERVICE_NAME}),
         scope="ops:diagnose",
         timeout_s=25,
@@ -278,9 +279,9 @@ def register(registry):
         "Restart configured service",
         "Configured launchd, Docker and remote service restart. Use when restarting an "
         "allowlisted launchd/docker/remote service. Requires ops:restart and a reason. Returns "
-        "a recovery job (up to 120s) after automatically silencing its probe for ten minutes; "
-        "enforces a durable ten-minute cooldown. Poll jobs_get for recovered; Switchboard "
-        "cannot restart itself.",
+        "a recovery job (up to 120s; 7 min if a hung LaunchAgent exits slowly) after "
+        "automatically silencing its probe for ten minutes; enforces a durable ten-minute "
+        "cooldown. Poll jobs_get for recovered; Switchboard cannot restart itself.",
         obj({"service": SERVICE_NAME, "reason": string(200)}, ("service", "reason")),
         scope="ops:restart",
         tier="write",

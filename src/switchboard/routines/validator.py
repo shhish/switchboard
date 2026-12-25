@@ -17,6 +17,7 @@ from .language import (
     walk_conditions,
 )
 from .model import EMPTY_MODEL, finite, normalize_value, until_value
+from .scene_model import unknown_scene_rooms
 from .templates import fields, has_template
 
 # Tools a routine may never call: approvals and routine management stay with
@@ -287,8 +288,14 @@ def check_model_references(definition, model, values=None):
     for path, step in routine_steps(definition):
         kind = step["kind"]
         path = f"steps.{path}.{kind}"
-        if kind == "scene.run" and step["scene"] not in model.get("scenes", {}):
-            problems.append(f"{path}: unknown engine scene '{step['scene']}'")
+        if kind == "scene.run":
+            scenes = model.get("scenes", {})
+            name = step["scene"]
+            if name not in scenes:
+                problems.append(f"{path}: unknown engine scene '{name}'")
+            elif "rooms" in step:
+                for room in unknown_scene_rooms(scenes, name, step["rooms"]):
+                    problems.append(f"{path}: scene '{name}' has no room '{room}'")
         if kind in ("variable.set", "variable.reset"):
             if var := variable(step["name"], path):
                 if var["type"] in ("occupancy", "person_home"):

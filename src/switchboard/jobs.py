@@ -8,17 +8,38 @@ import uuid
 from .errors import CapabilityError
 from .names import canonical_name
 
+RESUME_WINDOW_S = 2 * 3600
+
+
+def resume_args(row):
+    """Arguments a running job left for the next start, or None."""
+    try:
+        value = json.loads(row["result"] or "null")
+    except ValueError:
+        return None
+    resume = value.get("resume") if isinstance(value, dict) else None
+    return resume if row["status"] == "running" and isinstance(resume, dict) else None
+
 
 class Jobs:
     def __init__(self, storage):
         self.db = storage.db
         self.tasks = {}
-        # No Phase-2 handler supports resume. Never claim an interrupted action succeeded.
+        self.closing = False
+        # A job submitted with resume arguments is safe to run again from the start; its
+        # owner picks it up from here. Any other interrupted job failed: never claim that
+        # an interrupted action succeeded.
+        self.interrupted = []
+        for row in self.db.execute("SELECT * FROM jobs WHERE status='running'").fetchall():
+            resume = resume_args(row)
+            if resume is not None and time.time() - row["created_at"] < RESUME_WINDOW_S:
+                self.interrupted.append((row["id"], row["capability"], row["client"], resume))
+        kept = [job_id for job_id, *_ in self.interrupted]
         with self.db:
             self.db.execute(
-                """UPDATE jobs SET status='failed',result=?,updated_at=?
-                WHERE status='running'""",
-                (json.dumps({"reason": "service restarted"}), time.time()),
+                f"""UPDATE jobs SET status='failed',result=?,updated_at=?
+                WHERE status='running' AND id NOT IN ({",".join("?" for _ in kept)})""",
+                (json.dumps({"reason": "service restarted"}), time.time(), *kept),
             )
 
     def create(self, capability, client):
@@ -39,8 +60,17 @@ class Jobs:
         result = dict(row)
         result["capability"] = canonical_name(result["capability"])
         result["job_id"] = result.pop("id")
-        result["result"] = json.loads(result["result"]) if result["result"] else None
+        result["result"] = (
+            json.loads(result["result"]) if result["result"] and resume_args(row) is None else None
+        )
         return result
+
+    async def wait(self, job_id, client, wait_s):
+        """The job as soon as it ends, or as it stands after wait_s."""
+        self.get(job_id, client)  # Ownership is checked before waiting.
+        if task := self.tasks.get(job_id):
+            await asyncio.wait({task}, timeout=wait_s)
+        return self.get(job_id, client)
 
     def list(self, client, limit=20):
         rows = self.db.execute(
@@ -70,18 +100,27 @@ class Jobs:
                 task.cancel()
         return self.get(job_id, client)
 
-    def submit(self, capability, client, operation):
-        """operation(job_id) can update progress; remote cancellation needs a future handler."""
+    def submit(self, capability, client, operation, *, resume=None):
+        """operation(job_id) can update progress; remote cancellation needs a future handler.
+
+        Pass resume (JSON arguments) only for an operation that re-reads its state and is
+        safe to start again; a restart then leaves the job running for its owner to resume.
+        """
         handle = self.create(capability, client)
-        job_id = handle["job_id"]
+        self.start(handle["job_id"], operation, resume=resume)
+        return handle
+
+    def start(self, job_id, operation, *, resume=None):
+        kept = {"resume": resume} if resume is not None else None
 
         async def run():
-            self.update(job_id, "running")
+            self.update(job_id, "running", result=kept)
             try:
                 result = await operation(job_id)
                 self.update(job_id, "succeeded", progress=1, result=result)
             except asyncio.CancelledError:
-                self.update(job_id, "cancelled", result={"reason": "cancelled"})
+                if not (self.closing and kept):
+                    self.update(job_id, "cancelled", result={"reason": "cancelled"})
                 raise
             except Exception:
                 self.update(job_id, "failed", result={"reason": "handler failed"})
@@ -91,9 +130,9 @@ class Jobs:
         task = asyncio.create_task(run())
         self.tasks[job_id] = task
         task.add_done_callback(lambda _: self.tasks.pop(job_id, None))
-        return handle
 
     async def close(self):
+        self.closing = True
         tasks = list(self.tasks.values())
         for task in tasks:
             task.cancel()

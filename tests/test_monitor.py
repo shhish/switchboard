@@ -10,7 +10,7 @@ import yaml
 from switchboard.alert_config import alert_settings, monitor_settings, ntfy_url
 from switchboard.alerts import MAX_AGE_S, AlertDelivery
 from switchboard.config import Config, validate_probes
-from switchboard.monitor import SYSTEM_PROBE, Monitor
+from switchboard.monitor import CYCLE_PROBE, SYSTEM_PROBE, Monitor
 from switchboard.storage import Storage
 
 from .conftest import change_policy, domain_payload
@@ -236,8 +236,8 @@ async def test_monitor_fresh_cycles_update_health_cache(core):
     assert result["outbox_backlog"] == 0
 
 
-async def test_lifecycle_and_slow_delivery_do_not_block_reads(core):
-    entered, release = asyncio.Event(), asyncio.Event()
+async def test_lifecycle_and_slow_delivery_do_not_block_reads(core, monkeypatch):
+    entered, release, completed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     core.config.monitor["enabled"] = True
     core.config.monitor["interval_s"] = 1
     core.config.alerts = alert_settings(
@@ -248,22 +248,120 @@ async def test_lifecycle_and_slow_delivery_do_not_block_reads(core):
         entered.set()
         await release.wait()
 
+    async def heartbeat():
+        completed.set()
+
     core.alerts.send = slow
+    monkeypatch.setattr(core.monitor, "heartbeat", heartbeat)
     change_policy(core.config, lambda p: p["clients"]["owner"]["scopes"].append("ops:admin"))
     queued = await core.call("owner", "ops_alerts_test", {})
     assert len(queued["outbox_ids"]) == 1
-    await asyncio.wait_for(entered.wait(), 2)
+    await asyncio.wait_for(entered.wait(), 10)
     await core.monitor.start()
-    for _ in range(100):
-        if core.monitor.status()["last_cycle_at"] is not None:
-            break
-        await asyncio.sleep(0.01)
-    result = await asyncio.wait_for(core.call("dot", "ops_alerts_status", {}), 1)
+    await asyncio.wait_for(completed.wait(), 10)
+    result = await asyncio.wait_for(core.call("dot", "ops_alerts_status", {}), 10)
     assert result["last_cycle_at"] is not None
     assert result["outbox_backlog"] == 1
     await core.monitor.close()
     assert core.monitor.task.done()
     release.set()
+
+
+async def test_stale_cycle_pages_once_and_discounts_previous_heartbeat(core, monkeypatch):
+    monitor = core.monitor
+    now = [1000]
+    monkeypatch.setattr("switchboard.monitor.time.time", lambda: now[0])
+    core.config.monitor.update(enabled=True, interval_s=60)
+    core.config.alerts = alert_settings(
+        {"ntfy": {"url_file": str(core.config.config_dir / "unused.url")}}
+    )
+    monitor.started_at = now[0]
+    monitor.process([], now[0])
+    with monitor.db:
+        monitor.db.executemany(
+            "INSERT INTO monitor_meta VALUES (?, ?)",
+            [("last_heartbeat_at", now[0]), ("last_heartbeat_ok", 1)],
+        )
+    now[0] += 300
+    monitor.check_cycle(now[0])
+    assert not outbox(core.storage)
+    now[0] += 1
+    monitor.check_cycle(now[0])
+    monitor.check_cycle(now[0] + 60)
+    status = await core.call("dot", "ops_alerts_status", {})
+    assert status["cycle_stale"] and status["heartbeat"]["last_ok"] is False
+    assert status["last_cycle_at"] == 1000
+    assert CYCLE_PROBE in status["probes"]
+    for name in status["probes"]:
+        monitor.validate_probe(name)
+    assert status["open_incidents"][0]["name"] == CYCLE_PROBE
+    monitor.process([], now[0])
+    assert not monitor.status()["cycle_stale"]
+    assert [json.loads(row["payload"])["kind"] for row in outbox(core.storage)] == [
+        "down",
+        "recovery",
+    ]
+
+
+@pytest.mark.parametrize("jump", [0, 3600, -3600])
+async def test_p1_2_restart_and_clock_jump_grace(core, monkeypatch, jump):
+    monitor = core.monitor
+    wall, elapsed = [5000], [10]
+    monkeypatch.setattr("switchboard.monitor.time.time", lambda: wall[0])
+    monitor.clock = lambda: elapsed[0]
+    core.config.monitor.update(enabled=True, interval_s=60)
+    core.config.alerts = alert_settings(
+        {"ntfy": {"url_file": str(core.config.config_dir / "unused.url")}}
+    )
+    monitor.process([], 1000)
+    with monitor.db:
+        monitor.db.executemany(
+            "INSERT INTO monitor_meta VALUES (?, ?)",
+            [("last_heartbeat_at", 1000), ("last_heartbeat_ok", 1)],
+        )
+
+    async def idle():
+        pass
+
+    monkeypatch.setattr(monitor, "run", idle)
+    monkeypatch.setattr(monitor, "watch_cycles", idle)
+    await monitor.start()
+    try:
+        wall[0] += 299
+        elapsed[0] += 299
+        monitor.check_cycle(wall[0])
+        assert monitor.status()["heartbeat"]["last_ok"]
+        assert not outbox(core.storage)
+        wall[0] += 2 + jump
+        elapsed[0] += 2
+        monitor.check_cycle(wall[0])
+        assert monitor.status()["cycle_stale"] is (jump == 0)
+        assert bool(outbox(core.storage)) is (jump == 0)
+        if jump:
+            assert monitor.status()["heartbeat"]["last_ok"]
+            wall[0] += 60
+            elapsed[0] += 60
+            monitor.check_cycle(wall[0])
+            assert monitor.status()["cycle_stale"]
+            assert len(outbox(core.storage)) == 1
+    finally:
+        await monitor.close()
+
+
+async def test_slow_auxiliary_work_does_not_hold_open_cycles(core, monkeypatch):
+    entered = asyncio.Event()
+
+    async def slow():
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(core.watches, "evaluate", slow)
+    await core.monitor.cycle(background=True)
+    await asyncio.wait_for(entered.wait(), 5)
+    task = core.monitor.auxiliary["watches"]
+    await asyncio.wait_for(core.monitor.cycle(background=True), 5)
+    assert core.monitor.auxiliary["watches"] is task and not task.done()
+    await core.monitor.close()
 
 
 async def test_alert_tools_scopes_and_example_policy(core):
@@ -393,6 +491,7 @@ def test_valid_monitor_and_alert_config_load(config):
         "privacy_volumes": [],
         "privacy_log_detail": False,
         "privacy_reset": {"enabled": False},
+        "auto_restart": {"enabled": False},
     }
     assert loaded.alerts["ntfy"]["url_file"].startswith("/")
     assert loaded.probes[0]["alert"] is False

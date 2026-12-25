@@ -20,12 +20,16 @@ from .ask_actions import apply_action, validate_action
 from .auth import private_dir
 from .domains.board import (
     ASK_DETAIL,
+    ASK_KIND_FIELDS,
+    ASK_KIND_ONLY_FIELDS,
     ASK_MEDIA_MAX_BYTES,
     ASK_PROMPT,
     CARD_LINKS,
     CARD_STEPS,
     CARD_TITLE,
     COLUMNS,
+    EVIDENCE_VALUE,
+    ROOT_PROMPT,
 )
 from .domains.common import sanitize_text
 from .errors import CapabilityError
@@ -33,13 +37,30 @@ from .execution import Execution
 from .git import Git, invalid, mapping
 from .gitea import SLUG
 from .memory import CALL_CONTEXT
+from .protocol import MCP_WAIT_SLICE_S
 from .schema import validate
+from .services import redact_line
 
 CACHE_SECONDS = 300
 SENTENCE_BREAK = re.compile(
     r"""(?:[!?]+|(?<!\b[A-Z])(?<!(?i:\bMr|\bMs|\bDr|\bvs))(?<!(?i:\be\.g|\bi\.e))\.)"""
     r"""["'”’)\]]*(?=\s+\S)|[。！？]+["'”’）】]*(?=\s*[^。！？"'”’）】\s])"""
 )
+
+
+def share(wanted, limit):
+    """Cards per column within `limit`: what waits or moves first, then the backlog evenly.
+
+    Filling columns in board order let 100 ideas and queued cards empty Needs you and
+    In progress in every client (2026-12-22).
+    """
+    given = dict.fromkeys(wanted, 0)
+    for group in (("Needs you",), ("In progress",), ("Done",), ("Up next", "Ideas")):
+        names = sorted((n for n in group if n in wanted), key=lambda n: (wanted[n], group.index(n)))
+        for left, name in zip(range(len(names), 0, -1), names, strict=True):
+            given[name] = min(wanted[name], -(-limit // left) if left > 1 else limit)
+            limit -= given[name]
+    return given
 
 
 def text(value, limit=200):
@@ -250,6 +271,7 @@ class Board:
     def summary(self, issue, repo, column):
         issue_id = positive(issue.get("id"))
         number = positive(issue.get("number"))
+        card = f"{repo.split('/', 1)[1]}#{number}"
         receipt = self.core.storage.db.execute(
             "SELECT claimed_by, last_actor, last_note, summary, steps, links "
             "FROM board_cards LEFT JOIN board_card_shapes USING (issue_id) WHERE issue_id=?",
@@ -267,13 +289,17 @@ class Board:
                 "title=excluded.title, column_name=excluded.column_name",
                 (
                     issue_id,
-                    f"{repo.split('/', 1)[1]}#{number}",
+                    card,
                     text(issue.get("title")),
                     "Done" if issue["state"] == "closed" else column,
                 ),
             )
+            # Asks outlive a repo rename or an issue transfer; the issue ID does not change.
+            self.core.storage.db.execute(
+                "UPDATE board_asks SET card=? WHERE issue_id=? AND card!=?", (card, issue_id, card)
+            )
         return {
-            "card": f"{repo.split('/', 1)[1]}#{number}",
+            "card": card,
             "repo": repo.split("/", 1)[1],
             "number": number,
             "title": text(issue.get("title")),
@@ -306,8 +332,7 @@ class Board:
                 card["open_asks"] = self.open_asks(issue["id"])
                 groups[card["column"]].append(card)
         needs_you = sum(c["state"] == "open" for c in groups["Needs you"])
-        remaining = args.get("limit", 60)
-        result = []
+        shown = {}
         for name, cards in groups.items():
             if args.get("column") and args["column"] != name:
                 continue
@@ -316,12 +341,13 @@ class Board:
             ):
                 continue
             cards.sort(key=lambda c: (c["updated"], c["number"]), reverse=True)
-            count = len(cards)
-            size = min(remaining, 15 if name == "Done" else remaining)
-            selected = cards[:size]
-            remaining -= len(selected)
-            truncated |= len(selected) < count
-            result.append({"title": name, "count": count, "cards": selected})
+            shown[name] = min(len(cards), 15) if name == "Done" else len(cards)
+        shown = share(shown, args.get("limit", 60))
+        truncated |= any(shown[name] < len(groups[name]) for name in shown)
+        result = [
+            {"title": name, "count": len(groups[name]), "cards": groups[name][:size]}
+            for name, size in shown.items()
+        ]
         open_cards = {
             issue["id"]
             for issue, repo, _ in rows
@@ -373,13 +399,18 @@ class Board:
                 result["truncated"] = True
         return result
 
-    async def lookup(self, repo, number):
+    async def lookup(self, repo, number, issue_id=None):
+        """Find a card by name, or by issue ID when one is known: names change on a rename."""
         board, rows, partial = await self.snapshot()
-        member = next((r for r in rows if r[1] == repo and r[0]["number"] == number), None)
+        if issue_id is None:
+            member = next((r for r in rows if r[1] == repo and r[0]["number"] == number), None)
+        else:
+            member = next((r for r in rows if r[0]["id"] == issue_id), None)
         if member is None:
             if partial:
                 raise CapabilityError("backend_invalid", "gitea: board membership scan truncated")
             raise CapabilityError("not_found", "Card is not attached to the configured board")
+        repo, number = member[1], member[0]["number"]
         issue = await self.read_issue(repo, number, member[0]["id"])
         self.summary(issue, repo, member[2])  # Validate presentation fields before any mutation.
         return board, issue, member[2]
@@ -564,6 +595,25 @@ class Board:
                 "duplicate": False,
             }
 
+    async def update(self, client, args):
+        repo, number = self.reference(args["card"])
+        self.core.policy.require_git_repo(repo)
+        title = card_shape_line(args["title"], "title")
+        async with self._write_lock:
+            _, issue, column = await self.lookup(repo, number)
+            if issue.get("title") == title:
+                return {"status": "ok", **self.summary(issue, repo, column)}
+            updated = mapping(
+                await self.api.request(
+                    f"{self.git.path(repo)}/issues/{number}",
+                    method="PATCH",
+                    payload={"title": title},
+                )
+            )
+            if updated.get("id") != issue["id"] or updated.get("title") != title:
+                invalid()
+            return {"status": "ok", **self.record(updated, repo, column, client)}
+
     async def move(self, client, args):
         repo, number = self.reference(args["card"])
         self.core.policy.require_git_repo(repo)
@@ -648,35 +698,41 @@ class Board:
             )
         return prompt
 
+    def split_prompt(self, value, detail):
+        """Move context written after the question into detail instead of refusing it.
+
+        "Restart Xcode? It hung on Dec 15." was the commonest refused ask (18 of 47
+        refusals in recent sessions, Dec 2026). Only a leading question is split:
+        anything ambiguous, such as two questions or a question at the end, still goes
+        back to the asker.
+        """
+        validate(value, ASK_PROMPT, "prompt")
+        plain = self.nonblank(value, ASK_PROMPT["maxLength"])
+        boundary = SENTENCE_BREAK.search(plain)
+        if not boundary:
+            return value, detail
+        question, rest = plain[: boundary.end()].strip(), plain[boundary.end() :].strip()
+        if not question.rstrip("\"'”’)]").endswith("?") or "?" in rest or "？" in rest:
+            return value, detail
+        joined = f"{rest} {detail}" if detail else rest
+        if len(joined) > ASK_DETAIL["maxLength"]:
+            return value, detail
+        return question, joined
+
     def ask_spec(self, args):
         kind = args["kind"]
-        option_args = {
-            "action",
-            "options",
-            "multiple",
-            "allow_other",
-            "recommended",
-            "yes_label",
-            "no_label",
-            "destructive",
-            "destination",
-        }
-        allowed = {
-            "confirm": {"yes_label", "no_label", "recommended", "destructive", "action"},
-            "choice": {"options", "multiple", "allow_other", "recommended"},
-            "text": set(),
-            "form": {"fields"},
-            "plan": {"steps", "destructive"},
-            "secret": {"destination"},
-        }[kind]
-        if (option_args | {"fields", "steps"}) & args.keys() - allowed:
-            raise CapabilityError("invalid_arguments", "Arguments do not match the ask kind")
+        wrong = (ASK_KIND_ONLY_FIELDS & args.keys()).difference(ASK_KIND_FIELDS[kind])
+        if wrong:
+            raise CapabilityError(
+                "invalid_arguments", f"kind={kind} does not accept {', '.join(sorted(wrong))}"
+            )
         detail = None
         if "detail" in args:
             validate(args["detail"], ASK_DETAIL, "detail")
             detail = self.nonblank(args["detail"], ASK_DETAIL["maxLength"])
+        prompt, detail = self.split_prompt(args["prompt"], detail)
         spec = {
-            "prompt": self.ask_prompt(args["prompt"]),
+            "prompt": self.ask_prompt(prompt),
             "detail": detail,
             "options": [],
             "pictures": [
@@ -696,7 +752,9 @@ class Board:
             "evidence": [
                 {
                     "label": self.nonblank(r["label"], 100),
-                    "value": self.nonblank(r["value"], 40) if "value" in r else None,
+                    "value": self.nonblank(r["value"], EVIDENCE_VALUE["maxLength"])
+                    if r.get("value") is not None
+                    else None,
                     "state": r.get("state", "done"),
                 }
                 for r in args.get("evidence", [])
@@ -1041,6 +1099,64 @@ class Board:
             )
         ]
 
+    async def answers(self, client, args):
+        """Counts per local day plus recent signed root requests, from the local ask table."""
+        days = args.get("days", 30)
+        today = datetime.now().astimezone().date()
+        first = today - timedelta(days=days - 1)
+        counts = {
+            (first + timedelta(days=n)).isoformat(): {"answers": 0, "signed": 0}
+            for n in range(days)
+        }
+        signed = []
+        start = datetime(first.year, first.month, first.day).astimezone(UTC)
+        for row in self.core.storage.db.execute(
+            "SELECT ask_id, card, asker, answer, spec, answered_at FROM board_asks "
+            "WHERE state='answered' AND julianday(answered_at)>=julianday(?) "
+            "ORDER BY julianday(answered_at) DESC, rowid DESC",
+            (start.isoformat(),),
+        ):
+            answered = datetime.fromisoformat(row["answered_at"])
+            day = counts.get(answered.astimezone().date().isoformat())
+            if day is None:
+                continue  # A clock step can leave an answer dated after today.
+            day["answers"] += 1
+            spec = json.loads(row["spec"])
+            action = spec.get("action", {})
+            if action.get("type") != "run_as_root":
+                continue
+            day["signed"] += 1
+            if len(signed) == 10:
+                continue
+            result = action.get("result")
+            if json.loads(row["answer"] or "{}").get("choice") == ["no"]:
+                result = "declined"
+            signed.append(
+                {
+                    "ask_id": row["ask_id"],
+                    "card": text(row["card"], 240),
+                    "title": self.signed_title(spec),
+                    "asked_by": text(row["asker"]),
+                    "answered": answered.isoformat(timespec="seconds"),
+                    "result": result if result in {"applied", "failed", "declined"} else "pending",
+                }
+            )
+        return {
+            "status": "ok",
+            "days": [{"date": date, **day} for date, day in counts.items()],
+            "total": sum(day["answers"] for day in counts.values()),
+            "total_signed": sum(day["signed"] for day in counts.values()),
+            "signed": signed,
+        }
+
+    @staticmethod
+    def signed_title(spec):
+        """The asker's reason. elevate_request moves a long one into detail."""
+        prompt = spec.get("prompt")
+        reason = spec.get("detail") if prompt == ROOT_PROMPT else prompt
+        plain = redact_line(" ".join(markdown_lines(prose(reason)))) or "Root request"
+        return plain if len(plain) <= 80 else plain[:79].rsplit(" ", 1)[0].rstrip(" ,;:.") + "…"
+
     @staticmethod
     def read_picture(path):
         # Walk an already resolved absolute path without following any new symlinks.
@@ -1092,7 +1208,12 @@ class Board:
             except (OSError, ValueError, RuntimeError):
                 raise CapabilityError(
                     "invalid_arguments",
-                    "Pictures require a regular PNG/JPEG within configured roots, up to 360 KiB",
+                    "Pictures require an absolute path to a regular PNG/JPEG up to 360 KiB. "
+                    + (
+                        "Allowed directories are " + ", ".join(map(str, roots))
+                        if roots
+                        else "No picture directories are configured."
+                    ),
                 ) from None
         return pictures
 
@@ -1371,10 +1492,10 @@ class Board:
 
     async def ask_wait(self, client, args):
         start = self.clock()
-        deadline = start + args.get("timeout_s", 120)
-        row = self.ask_row(args["ask_id"])
-        await self.core.root_actions.refresh(row["ask_id"])
-        row = self.ask_row(row["ask_id"])
+        ask_id = args["ask_id"]
+        slice_s = min(args.get("timeout_s", MCP_WAIT_SLICE_S), MCP_WAIT_SLICE_S)
+        deadline = start + slice_s
+        row = self.ask_row(ask_id)
 
         def waiting(row):
             return (
@@ -1382,18 +1503,30 @@ class Board:
                 or json.loads(row["spec"]).get("action", {}).get("result") == "running"
             )
 
-        while waiting(row):
-            remaining = deadline - self.clock()
-            if remaining <= 0:
-                break
-            await self.sleep(min(2, remaining))
-            await self.core.root_actions.refresh(args["ask_id"])
-            row = self.ask_row(args["ask_id"])
+        if slice_s:
+            budget = asyncio.timeout(slice_s)
+            try:
+                async with budget:
+                    while True:
+                        await self.core.root_actions.refresh(ask_id)
+                        row = self.ask_row(ask_id)
+                        remaining = deadline - self.clock()
+                        if not waiting(row) or remaining <= 0:
+                            break
+                        await self.sleep(min(2, remaining))
+            except TimeoutError:
+                if not budget.expired():
+                    raise
+                row = self.ask_row(ask_id)
+        timed_out = waiting(row)
         return {
             "status": "ok",
             "ask": self.ask_object(row),
             "waited_s": max(0, self.clock() - start),
-            "timed_out": waiting(row),
+            "timed_out": timed_out,
+            "retry": {"ask_id": ask_id, "timeout_s": slice_s or MCP_WAIT_SLICE_S}
+            if timed_out
+            else None,
         }
 
     async def move_ask_card(self, board, issue, column):
@@ -1421,6 +1554,31 @@ class Board:
             try:
                 await self.finish_ask(
                     "Switchboard", {"ask_id": row["ask_id"]}, withdraw=True, retirement=receipt
+                )
+            except CapabilityError:
+                if self.ask_row(row["ask_id"])["state"] == "open":
+                    raise
+
+    async def prune_root_asks(self):
+        """Close root requests whose signed payload expired: the helper refuses them."""
+        rows = self.core.storage.db.execute(
+            "SELECT ask_id, spec FROM board_asks WHERE state='open' "
+            "AND json_extract(spec, '$.action.type')='run_as_root' ORDER BY created_at LIMIT 50"
+        ).fetchall()
+        for row in rows:
+            try:
+                wire = base64.b64decode(json.loads(row["spec"])["action"]["sign_payload"])
+                expires = float(json.loads(wire)["expires"])
+            except (KeyError, TypeError, ValueError):
+                continue  # Not a signed request this code wrote; leave it to a person.
+            if expires > time.time():
+                continue
+            try:
+                await self.finish_ask(
+                    "Switchboard",
+                    {"ask_id": row["ask_id"]},
+                    withdraw=True,
+                    retirement="Root request expired unanswered. Nothing ran",
                 )
             except CapabilityError:
                 if self.ask_row(row["ask_id"])["state"] == "open":
@@ -1467,7 +1625,10 @@ class Board:
             )
             repo, number = self.reference(row["card"])
             self.core.policy.require_git_repo(repo)
-            board, issue, column = await self.lookup(repo, number)
+            board, issue, column = await self.lookup(repo, number, row["issue_id"])
+            # The lookup refreshed the stored card name if its repo was renamed.
+            repo, number = self.reference(self.ask_row(row["ask_id"])["card"])
+            self.core.policy.require_git_repo(repo)
             spec = json.loads(row["spec"])
             if secret:
                 # The value is written to its store here and goes no further.

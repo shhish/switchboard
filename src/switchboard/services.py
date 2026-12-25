@@ -11,12 +11,18 @@ import stat
 import time
 from pathlib import Path
 
-from . import host_pressure, hostcmd, remote
+from . import _monitor_probe, host_pressure, hostcmd, remote
 from .audit import redact
 from .config import allowed_log_path, validate_services
 from .errors import CapabilityError
 
 TAIL_LIMIT = 2 * 1024 * 1024
+# Longest LaunchAgent ExitTimeOut here is 330 s (OpenClaw); then launchd sends SIGKILL.
+SLOW_EXIT_POLL_S = 420
+# Plex can be started as a plain executable with no LaunchServices job.
+APP_EXECUTABLE_SUFFIXES = {
+    "com.plexapp.plexmediaserver": "/Plex Media Server.app/Contents/MacOS/Plex Media Server",
+}
 SECRET_KEY = r"(?:authorization|x-api-key|x-plex-token|api_?key|token|password|secret)"
 KEY_VALUE = re.compile(
     rf"""(?i)(["']?{SECRET_KEY}["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|[^\r\n,;&}}\]]+)"""
@@ -61,7 +67,7 @@ def number(value):
     return value
 
 
-def processes(text):
+def processes(text, *, include_command=False):
     rows = []
     for line in text.splitlines():
         fields = line.split(None, 3)
@@ -75,6 +81,7 @@ def processes(text):
                     "cpu_percent": number(cpu),
                     "rss_mb": round(number(rss) / 1024, 2),
                     "name": Path(comm).name[:300],
+                    **({"command": comm} if include_command else {}),
                 }
             )
         except ValueError:
@@ -355,6 +362,12 @@ class Services:
             }
         return row
 
+    async def local_process_metrics(self, settings):
+        if not any("docker" not in service["runtime"] for service in settings.values()):
+            return {}
+        code, text, _ = await self.command([hostcmd.PS, "-Axo", "pid,pcpu,rss,comm"])
+        return {p["pid"]: p for p in processes(text, include_command=True)} if not code else {}
+
     async def status(self, name=None):
         if name is not None:
             canonical_name, setting = self.resolve_service(name)
@@ -368,10 +381,10 @@ class Services:
             & self.core.config.remote_hosts.keys()
         )
         local = {n: s for n, s in settings.items() if next(iter(s["runtime"])) not in hosts}
-        host_replies, local_rows, process_result = await asyncio.gather(
+        host_replies, local_rows, metrics = await asyncio.gather(
             asyncio.gather(*(self.remote_status(h) for h in hosts)),
             asyncio.gather(*(self.runtime_status(n, s) for n, s in local.items())),
-            self.command([hostcmd.PS, "-Axo", "pid,pcpu,rss,comm"]),
+            self.local_process_metrics(local),
         )
         replies = dict(zip(hosts, host_replies, strict=True))
         by_name = {r["name"]: r for r in local_rows}
@@ -385,13 +398,21 @@ class Services:
             else:
                 row = by_name[n]
             rows.append(row)
-        code, text, _ = process_result
-        metrics = {p["pid"]: p for p in processes(text)} if not code else {}
         for row in rows:
+            setting = settings[row["name"]]
+            if row["runtime"] == "app" and not row["running"]:
+                suffix = APP_EXECUTABLE_SUFFIXES.get(setting["runtime"]["app"])
+                if suffix and (
+                    process := next(
+                        (p for p in metrics.values() if p["command"].endswith(suffix)), None
+                    )
+                ):
+                    row.update(status="running", running=True, pid=process["pid"])
+                    row.pop("reason", None)
             # Docker Desktop PIDs live in its VM; matching them to host processes is wrong.
             if row["runtime"] not in ("docker", "remote") and (metric := metrics.get(row["pid"])):
                 row.update(cpu_percent=metric["cpu_percent"], rss_mb=metric["rss_mb"])
-            probe = settings[row["name"]].get("probe")
+            probe = setting.get("probe")
             row["silenced"] = bool(probe and self.core.monitor.silenced(probe, time.time()))
             if probe:
                 state = self.core.storage.db.execute(
@@ -497,7 +518,10 @@ class Services:
             [hostcmd.PS, "-Axo", "pid,pcpu,rss,comm"],
             [hostcmd.SYSCTL, "-n", host_pressure.KERNEL_PRESSURE],
         ]
-        results = await asyncio.gather(*(self.command(argv) for argv in commands))
+        results, disk_rows = await asyncio.gather(
+            asyncio.gather(*(self.command(argv) for argv in commands)),
+            _monitor_probe.sample_filesystem("snapshot-disks"),
+        )
         values = [text if not code else "" for code, text, _ in results]
         boot, total, swap, vm, ps, kernel = values
         result = {"status": "ok", "cpu_count": os.cpu_count(), "memory": {}, "swap": {}}
@@ -505,7 +529,7 @@ class Services:
             result["load_averages"] = list(os.getloadavg())
         except OSError:
             result["load_averages"] = []
-        result["pressure"] = host_pressure.reading(
+        result["pressure"] = await host_pressure.snapshot(
             kernel, result["load_averages"], result["cpu_count"], swap
         )
         if match := re.search(r"sec\s*=\s*(\d+)", boot):
@@ -540,12 +564,14 @@ class Services:
         rows = processes(ps)
         result["top_cpu"] = sorted(rows, key=lambda p: p["cpu_percent"], reverse=True)[:8]
         result["top_rss"] = sorted(rows, key=lambda p: p["rss_mb"], reverse=True)[:8]
-        result["disks"] = await asyncio.to_thread(disks)
+        result["disks"] = disk_rows or []
         result["unavailable"] = [
             argv[0].rsplit("/", 1)[-1] + ":" + argv[-1]
             for argv, r in zip(commands, results, strict=True)
             if r[0]
         ]
+        if disk_rows is None:
+            result["unavailable"].append("disks")
         return result
 
     async def restart(self, client, args):
@@ -581,6 +607,7 @@ class Services:
             db.execute("INSERT OR REPLACE INTO service_restarts VALUES (?, ?)", (name, now))
         if probe := settings.get("probe"):
             self.core.monitor.restart_silence(probe, args["reason"], client)
+        slow_exit = False
         if kind in self.core.config.remote_hosts:
             data = await remote.call(self.core, kind, "restart", target)
             if data.get("restarted") is not True:
@@ -594,13 +621,18 @@ class Services:
                 else [hostcmd.DOCKER, "restart", target]
             )
             code, _, _ = await self.command(argv)
-            if code:
+            # A hung process ignores SIGTERM, so `kickstart -k` blocks until launchd's
+            # ExitTimeOut sends SIGKILL. launchd still finishes the restart after our
+            # client gives up: keep watching for recovery instead of reporting failure.
+            slow_exit = kind == "launchd" and code == -1
+            if code and not slow_exit:
                 raise CapabilityError(
                     "backend_down", "Restart command failed; cooldown and silence remain active"
                 )
+        poll_timeout = max(self.poll_timeout, SLOW_EXIT_POLL_S) if slow_exit else self.poll_timeout
 
         async def recover(job_id):
-            deadline = asyncio.get_running_loop().time() + self.poll_timeout
+            deadline = asyncio.get_running_loop().time() + poll_timeout
             while True:
                 try:
                     async with asyncio.timeout(

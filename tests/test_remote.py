@@ -334,6 +334,7 @@ async def test_status_batch_and_remote_metrics_do_not_use_mac_pid(pi):
     result = await core.call("codex", "ops_service_status", {})
     rows = {r["name"]: r for r in result["services"]}
     assert ssh_calls(calls) == ["status"]
+    assert all(argv[0] != hostcmd.PS for argv, _ in calls)
     assert rows["homebridge"]["runtime"] == "remote" and rows["homebridge"]["host"] == "remotehost"
     assert rows["homebridge"]["state"] == "active/running"
     assert rows["homebridge"]["restart_count"] == 4
@@ -344,6 +345,7 @@ async def test_status_batch_and_remote_metrics_do_not_use_mac_pid(pi):
     calls.clear()
     await core.call("codex", "ops_service_status", {"service": "homebridge"})
     assert ssh_calls(calls) == ["status"]
+    assert all(argv[0] != hostcmd.PS for argv, _ in calls)
 
 
 async def test_unreachable_host_isolated_from_other_hosts_and_mac(pi):

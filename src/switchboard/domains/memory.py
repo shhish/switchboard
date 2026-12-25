@@ -7,7 +7,11 @@ from .common import array, output
 BOOL = {"type": "boolean"}
 ID = string(40)
 DOMAIN = {"type": "string", "enum": list(DOMAIN_SCOPES)}
-BRIEF_DOMAIN = {**string(40), "pattern": r"^[a-z0-9][a-z0-9_-]{0,39}$"}
+BRIEF_DOMAIN = {
+    **string(40),
+    "pattern": r"^[A-Za-z0-9][A-Za-z0-9_-]{0,39}$",
+    "description": "Domain or project slug, case-insensitive.",
+}
 KIND = {"type": "string", "enum": KINDS}
 LINK = obj(
     {"to": ID, "rel": {"type": "string", "enum": ["supports", "contradicts", "relates", "about"]}},
@@ -117,6 +121,8 @@ def register(registry):
         )(handler)
 
     async def brief(core, client, args):
+        if "domain" in args:
+            args = {**args, "domain": args["domain"].lower()}
         return core.memory.brief(client, args)
 
     declare(
@@ -124,7 +130,7 @@ def register(registry):
         "Shared memory brief",
         "Shared domain facts and owner preferences",
         "starting work in a domain (known: ops, media, home, tasks, calendar, books, console, dns, "
-        "storage, git, routines, general) or project slug; at most 6000 characters",
+        "storage, git, routines, general) or project slug, case-insensitive (6000 chars max)",
         obj({"domain": BRIEF_DOMAIN}),
         brief,
         output(brief=string(6000), known_domains=string(300)),

@@ -10,7 +10,7 @@ from switchboard import host_pressure, hostcmd
 from switchboard.alert_config import alert_settings
 from switchboard.domains.services import SNAPSHOT
 from switchboard.errors import CapabilityError
-from switchboard.host_pressure import sample as read_pressure
+from switchboard.host_pressure import sample_local as read_pressure
 from switchboard.monitor import HOST_PRESSURE_PROBE
 from switchboard.schema import validate
 
@@ -34,7 +34,11 @@ def readings(monkeypatch):
     monkeypatch.setattr(hostcmd, "run", run)
     monkeypatch.setattr(host_pressure.os, "getloadavg", lambda: (values["load"], 0.0, 0.0))
     monkeypatch.setattr(host_pressure.os, "cpu_count", lambda: values["cpus"])
-    monkeypatch.setattr(host_pressure, "sample", read_pressure)
+
+    async def monitor_reading():
+        return await read_pressure(include_reason=True)
+
+    monkeypatch.setattr(host_pressure, "sample", monitor_reading)
     return values, calls
 
 

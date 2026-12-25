@@ -1,10 +1,11 @@
 """Engine scenes through fake HomeRelay HTTP and the Switchboard registry."""
 
 import asyncio
+import json
 from datetime import UTC, datetime
 
 import pytest
-from aiohttp import web
+from aiohttp import StreamReader, web
 
 from switchboard.core import Core
 from switchboard.errors import CapabilityError
@@ -67,6 +68,12 @@ triggers: [manual]
 steps:
   - scene.run: {scene: evening}
 """
+TWO_ROOMS = MODEL.replace(
+    "    variants:\n",
+    "      Office: {default: {on: true, brightness: {curve: dusk, from: 60, to: 30}}}\n"
+    "    variants:\n",
+    1,
+)
 
 
 class Clock:
@@ -91,6 +98,8 @@ class SceneRelay(FakeHomeRelay):
         self.clock = clock
         self.scene_requests = []
         self.protected = set()
+        self.scene_errors = {}
+        self.scene_error_first_read = None
         self.failed_writes = set()
         self.emit_scene_runs = False
         self.inventory_override = None
@@ -169,6 +178,19 @@ class SceneRelay(FakeHomeRelay):
             if label in self.protected:
                 return web.json_response(
                     {"error": {"code": "scene_protected", "message": "private"}}, status=403
+                )
+            if label in self.scene_errors:
+                status, code = self.scene_errors[label]
+                if self.scene_error_first_read is not None:
+                    response = web.StreamResponse(status=status)
+                    await response.prepare(request)
+                    await response.write(b'{"error":')
+                    await self.scene_error_first_read.wait()
+                    await response.write(json.dumps({"code": code, "message": "secret"}).encode())
+                    await response.write_eof(b"}")
+                    return response
+                return web.json_response(
+                    {"error": {"code": code, "message": "secret"}}, status=status
                 )
             scene = next((row for row in self.scenes if label in (row["name"], row["id"])), None)
             if scene is None:
@@ -680,6 +702,52 @@ async def test_sync_creates_scene_and_keeps_its_stable_apple_id(scene_home):
     assert report["apple_scenes"][0]["engine_managed"] is True
 
 
+async def test_scene_sync_reports_homerelay_error_code_not_message(scene_home):
+    core, relay, _ = scene_home
+    relay.scene_errors["Evening"] = (502, "scene_edit_failed")
+    relay.scene_errors["apple-1"] = (502, "scene_edit_failed")
+    await activate_model(core)
+    report = await core.call("dot", "home_scenes", {})
+    assert actions_by_id(report, "evening")[0]["sync_problem"] == "home_scene_edit_failed"
+    assert "secret" not in json.dumps(report)
+    relay.scene_errors["Evening"] = relay.scene_errors["apple-1"] = (500, "weird")
+    runtime = core.routines.scene_engine
+    runtime.invalidate_sync()
+    await runtime.sync(core.routines.clock())
+    report = await core.call("dot", "home_scenes", {})
+    assert actions_by_id(report, "evening")[0]["sync_problem"] == "backend_error"
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [
+        ("scene_edit_failed", "home_scene_edit_failed"),
+        (["scene_edit_failed"], "backend_error"),
+        ("scene_edit_failed" + "x" * 8192, "backend_error"),
+    ],
+)
+async def test_scene_create_sync_reports_chunked_errors(scene_home, monkeypatch, code, expected):
+    core, relay, _ = scene_home
+    relay.scenes.clear()
+    relay.scene_errors["Evening"] = (502, code)
+    relay.scene_error_first_read = asyncio.Event()
+    read = StreamReader.read
+
+    async def signal_first_read(stream, size=-1):
+        chunk = await read(stream, size)
+        if chunk == b'{"error":':
+            relay.scene_error_first_read.set()
+        return chunk
+
+    monkeypatch.setattr(StreamReader, "read", signal_first_read)
+    await activate_model(core)
+    assert relay.scene_requests[0][3]["create"] is True
+    report = await core.call("dot", "home_scenes", {})
+    scene = actions_by_id(report, "evening")[0]
+    assert scene["sync_problem"] == expected and scene["last_sync"] is None
+    assert "secret" not in json.dumps(report)
+
+
 async def test_protected_scene_metadata_and_403_show_a_plan_problem(scene_home):
     core, relay, _ = scene_home
     relay.scenes[0]["kind"] = "sleep"
@@ -1024,11 +1092,186 @@ async def test_off_override_omits_inherited_levels_in_run_and_sync(scene_home):
 
 async def activate_scene_routine(core, source=ROUTINE):
     version = await core.call("claude", "routines_propose", {"yaml": source})
+    assert version["status"] == "proposed", version
     result = await core.call(
         "claude", "routines_activate", {"routine": version["routine"], "hash": version["hash"]}
     )
     assert result["status"] == "approved", result
     return version
+
+
+def written_accessories(core, relay):
+    return {core.routines.index.chars[cid]["accessory_id"] for _, cid, _, _ in relay.writes}
+
+
+async def run_scoped_routine(core, options):
+    await activate_scene_routine(
+        core, ROUTINE.replace("scene: evening", f"scene: evening, {options}")
+    )
+    result = await core.call("claude", "routines_run", {"routine": "home.lights"})
+    assert result["status"] == "running", result
+    run_id = result["run_id"]
+    await until(lambda: core.routines.store.run(run_id)["finished_at"] is not None)
+    assert core.routines.store.run(run_id)["status"] == "succeeded"
+
+
+@pytest.mark.parametrize("tool", ["routines_plan", "routines_propose"])
+@pytest.mark.parametrize(
+    ("options", "problem"),
+    [
+        ("rooms: [Attic]", "Attic"),
+        ("rooms: []", "non-empty"),
+        ("rooms: Hall", "list"),
+        ("only_on: 1", "true or false"),
+    ],
+)
+async def test_scene_scope_validation(scene_home, tool, options, problem):
+    core, _, _ = scene_home
+    await activate_model(core, TWO_ROOMS)
+    source = ROUTINE.replace("scene: evening", f"scene: evening, {options}")
+    result = await core.call("claude", tool, {"yaml": source})
+    assert result["error"]["code"] == "invalid_routine", result
+    assert problem in result["error"]["message"], result
+
+
+async def test_scene_room_scope_writes_and_undo_leave_other_follow_active(scene_home):
+    core, relay, _ = scene_home
+    runtime = core.routines.scene_engine
+    await activate_model(core, TWO_ROOMS)
+    assert (await core.call("claude", "home_scene_run", {"scene": "evening"}))["status"] == "ok"
+    office = runtime.active[("Home", "Office")]
+    relay.writes.clear()
+
+    await run_scoped_routine(core, "rooms: [hall]")
+    assert written_accessories(core, relay) == {"light-1", "adaptive", "sw"}
+    assert set(journal(core, "scene_snapshot")[0]["values"]) == {"light-1", "adaptive", "sw"}
+    assert runtime.active[("Home", "Office")] is office
+
+    relay.writes.clear()
+    assert (await core.call("claude", "home_scene_undo", {"scene": "evening"}))["status"] == "ok"
+    assert written_accessories(core, relay) == {"light-1", "adaptive", "sw"}
+    assert runtime.active[("Home", "Office")] is office
+
+
+async def test_scene_only_on_scopes_plan_writes_and_follow(scene_home, monkeypatch):
+    core, relay, clock = scene_home
+    runtime = core.routines.scene_engine
+    elevation = [6]
+    monkeypatch.setattr(runtime, "elevation", lambda: elevation[0])
+    relay.characteristic("sw-on")["value"] = False
+    relay.characteristic("other-on")["value"] = True
+    await core.routines.refresh_index()
+    await activate_model(core, TWO_ROOMS)
+    options = "rooms: [Hall], only_on: true"
+    source = ROUTINE.replace("scene: evening", f"scene: evening, {options}")
+    result = await core.call("claude", "routines_plan", {"yaml": source})
+    assert result["status"] == "ok", result
+    [step] = result["plan"]["steps"]
+    assert [row["accessory_id"] for row in step["actions"]] == ["adaptive"]
+    assert any("only if on" in note.lower() for note in step["notes"])
+    assert not relay.writes
+
+    await run_scoped_routine(core, options)
+    assert written_accessories(core, relay) == {"adaptive"}
+    assert set(journal(core, "scene_snapshot")[0]["values"]) == {"adaptive"}
+
+    relay.update("c-on", True, origin="write", cause="routine:fixture")
+    await until(lambda: core.routines.index.chars["c-on"]["value"] is True)
+    relay.writes.clear()
+    elevation[0] = -6
+    clock.advance(FOLLOW_S)
+    await runtime.follow(clock())
+    assert written_accessories(core, relay) == {"adaptive"}
+
+
+async def test_scene_scoped_toggle_restores_from_a_whole_scene_snapshot(scene_home):
+    core, relay, _ = scene_home
+    await activate_model(core, TWO_ROOMS)
+    first = await core.call("claude", "home_scene_run", {"scene": "evening"})
+    assert first["status"] == "ok", first
+    await until(lambda: core.routines.index.chars["other-brightness"]["value"] == 60)
+    relay.update("other-brightness", 95, origin="write", cause="routine:fixture")
+    await until(lambda: core.routines.index.chars["other-brightness"]["value"] == 95)
+    office = core.routines.scene_engine.active[("Home", "Office")]
+    relay.writes.clear()
+
+    await run_scoped_routine(core, "rooms: [Hall], toggle: true")
+    last = journal(core, "scene")[0]
+    assert last["mode"] == "toggle_restore"
+    assert last["snapshot_id"] == first["snapshot_id"]
+    assert written_accessories(core, relay) == {"light-1", "adaptive", "sw"}
+    assert relay.characteristic("other-brightness")["value"] == 95
+    assert core.routines.scene_engine.active[("Home", "Office")] is office
+
+
+async def test_scene_scoped_toggle_uses_a_snapshot_for_its_devices(scene_home):
+    core, relay, _ = scene_home
+    await activate_model(core, TWO_ROOMS)
+    await run_scoped_routine(core, "rooms: [Office]")
+    office_snapshot = journal(core, "scene_snapshot")[0]["id"]
+    await run_scoped_routine(core, "rooms: [Hall]")
+    await until(lambda: core.routines.index.chars["other-brightness"]["value"] == 60)
+    relay.writes.clear()
+
+    result = await core.call(
+        "claude", "home_scene_run", {"scene": "evening", "rooms": ["Office"], "toggle": True}
+    )
+    assert result["status"] == "ok", result
+    assert result["mode"] == "toggle_restore"
+    assert result["snapshot_id"] == office_snapshot
+    assert written_accessories(core, relay) == {"other"}
+    assert relay.characteristic("other-on")["value"] is False
+
+
+async def test_home_scene_run_only_on_can_turn_a_device_off(scene_home):
+    core, relay, _ = scene_home
+    await activate_model(core, TWO_ROOMS)
+    result = await core.call(
+        "claude", "home_scene_run", {"scene": "evening", "rooms": ["Hall"], "only_on": True}
+    )
+    assert result["status"] == "ok", result
+    assert result["applied"] == ["adaptive", "sw"]
+    assert result["skipped"] == ["light-1"]
+    assert relay.characteristic("sw-on")["value"] is False
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+async def test_scene_scoped_run_leaves_the_other_rooms_fade_running(scene_home, overlap):
+    core, relay, clock = scene_home
+    runtime = core.routines.scene_engine
+    await activate_model(core, with_fade(TWO_ROOMS))
+    asleep, resume = asyncio.Event(), asyncio.Event()
+
+    async def sleep(delay):
+        asleep.set()
+        await resume.wait()
+        await clock.sleep(delay)
+
+    runtime.sleep = sleep
+    args = {"scene": "evening", **({} if overlap else {"rooms": ["Office"]})}
+    old = asyncio.create_task(core.call("claude", "home_scene_run", args))
+    try:
+        await asyncio.wait_for(asleep.wait(), 2)
+        transition = runtime.transition
+        version = await activate_scene_routine(
+            core, ROUTINE.replace("scene: evening", "scene: evening, rooms: [Hall]")
+        )
+        result = await core.call("claude", "routines_run", {"routine": version["routine"]})
+        await until(lambda: runtime.lock._waiters)
+        assert runtime.transition is transition
+        assert not transition.stop.is_set()
+        assert not transition.ended_rooms
+        assert transition.skipped_devices == ({"light-1", "adaptive"} if overlap else set())
+        resume.set()
+        assert "other" in (await old)["applied"]
+        run_id = result["run_id"]
+        await until(lambda: core.routines.store.run(run_id)["finished_at"] is not None)
+        assert core.routines.store.run(run_id)["status"] == "succeeded"
+        assert relay.characteristic("other-brightness")["value"] == 60
+        assert runtime.active[("Home", "Office")].follows
+    finally:
+        resume.set()
+        await asyncio.gather(old, return_exceptions=True)
 
 
 async def test_adaptation_survives_supersession_and_ends_when_routine_disabled(

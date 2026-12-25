@@ -91,21 +91,6 @@ async def test_home_summary_and_state(core):
     assert result["error"]["code"] == "backend_ambiguous"
 
 
-async def test_calendar_reminders_truthful_windows(core):
-    result = await core.call("dot", "calendar_upcoming", {"days": 1})
-    assert len(result["events"]) == 1
-    assert result["events"][0]["title"] == "Meeting"
-    assert result["event_ids_available"] is False
-    result = await core.call("dot", "calendar_upcoming", {"days": 14})
-    assert result["requested_days"] == 14
-    assert "tomorrow" in result["coverage"]
-    result = await core.call("dot", "reminders_due", {"days": 7})
-    assert [row["id"] for row in result["reminders"]] == ["rem1"]
-    assert result["due_dates_available"] is False
-    assert "NEVER" not in json.dumps(result)
-    assert "Private Things" not in json.dumps(result)
-
-
 async def test_doctor_oauth_identity_needs_no_file_token(core, config):
     (config.token_dir / "remote.token").unlink()
     result = await core.call("owner", "ops_switchboard_status", {})
@@ -160,8 +145,6 @@ async def test_schema_validation(core, name, args):
         ("media_search", {"query": "Dune"}, "media"),
         ("home_list", {}, "home"),
         ("home_get", {"accessory_id": "a1"}, "home"),
-        ("calendar_upcoming", {}, "frame"),
-        ("reminders_due", {}, "frame"),
     ],
 )
 async def test_backend_down_structured(core, name, args, backend):

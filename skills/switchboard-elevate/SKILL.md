@@ -21,9 +21,9 @@ The owner approves in the Server app: Face ID signs its exact payload with a
 paired Secure Enclave key. Agents cannot sign or fabricate approval. A declined
 or unsigned answer runs nothing. Never substitute another execution path.
 
-Wait with `board_ask_wait {ask_id, timeout_s?}` (default 120, maximum 280 seconds).
-An answered ask with a running action still waits; timed_out means the wait
-expired, so wait again or read the card later. Report the final action result,
+Wait with `board_ask_wait {ask_id, timeout_s?}` in slices of up to 50 seconds.
+An answered ask with a running action still waits. On `timed_out`, pass `retry`
+as the next wait's arguments or read the card later. Report the final action result,
 exit code and useful output; do not call a running command complete. Switchboard
 keeps an output tail and posts one completion receipt on the card. A restart
 queries the helper by nonce and never resubmits commands.

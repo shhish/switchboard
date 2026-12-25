@@ -284,11 +284,12 @@ async def test_doctor_channel_modes_allowlist_and_monitor_age(core, monkeypatch)
     assert result["checks"]["monitor"]["status"] == "degraded"
     assert result["checks"]["alerts_ntfy"]["status"] == "ok"
     core.monitor.process([], 100)
-    monkeypatch.setattr("switchboard.doctor.time.time", lambda: 100 + 180)
+    stale_after = 100 + 5 * config.monitor["interval_s"]
+    monkeypatch.setattr("switchboard.doctor.time.time", lambda: stale_after)
     assert (await core.call("dot", "ops_switchboard_status", {}))["checks"]["monitor"][
         "status"
     ] == "ok"
-    monkeypatch.setattr("switchboard.doctor.time.time", lambda: 281)
+    monkeypatch.setattr("switchboard.doctor.time.time", lambda: stale_after + 1)
     assert (await core.call("dot", "ops_switchboard_status", {}))["checks"]["monitor"][
         "status"
     ] == "degraded"
@@ -407,3 +408,115 @@ async def test_smtp_rejects_untrusted_tls_without_authentication(config, tls):
             assert not any(verb == "AUTH" for verb, _ in commands)
         finally:
             storage.close()
+
+
+@pytest.mark.parametrize("failure", [None, "timeout", 302, 503])
+async def test_home_webhook_and_ntfy_fallback_are_one_outbox_delivery(config, failure, monkeypatch):
+    calls = []
+    token_file = private_file(config, "webhook.token", "fake-home-webhook-token")
+
+    class FakeSession:
+        @asynccontextmanager
+        async def post(self, url, **kwargs):
+            calls.append((url, kwargs))
+            if url.endswith("/notify") and failure == "timeout":
+                await asyncio.Event().wait()
+            yield type(
+                "Response", (), {"status": failure if url.endswith("/notify") and failure else 204}
+            )()
+
+    config.alerts = alert_settings(
+        {
+            "webhook": {"url": "http://127.0.0.1:4444/notify", "token_file": token_file},
+            "ntfy": {"url_file": private_file(config, "ntfy.url", "https://ntfy.sh/fake-topic")},
+        }
+    )
+    storage = Storage(config.state_dir)
+    delivery = AlertDelivery(config, storage)
+    delivery.session = FakeSession()
+    monkeypatch.setattr("switchboard.alerts.WEBHOOK_TIMEOUT_S", 0.25)
+    payload = {
+        "kind": "routine",
+        "home_kind": "presence_question",
+        "tier": "urgent",
+        "category": "presence",
+        "title": "Anyone home?",
+        "body": "Check presence",
+        "at": 99,
+    }
+    with storage.db:
+        [ident] = delivery.queue("presence:1", payload, 100)
+        assert delivery.queue("presence:1", payload, 100) == [ident]
+    await asyncio.gather(delivery.deliver_due(101), delivery.deliver_due(101))
+    with storage.db:
+        assert delivery.queue("presence:1", payload, 102) == [ident]
+    await delivery.deliver_due(102)
+    assert delivery.status()["outbox_backlog"] == 0
+    assert len(calls) == (1 if failure is None else 2)
+    assert calls[0] == (
+        "http://127.0.0.1:4444/notify",
+        {
+            "allow_redirects": False,
+            "headers": {"Authorization": "Bearer fake-home-webhook-token"},
+            "json": {
+                "id": ident,
+                "kind": "presence_question",
+                "category": "presence",
+                "at": 99,
+                "sent_at": 101,
+                "tier": "urgent",
+                "title": "Anyone home?",
+                "message": "Check presence",
+            },
+        },
+    )
+    if failure is not None:
+        assert calls[1][0] == "https://ntfy.sh/fake-topic"
+        assert calls[1][1]["headers"]["Priority"] == "high"
+        assert "Authorization" not in calls[1][1]["headers"]
+    storage.db.close()
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://192.0.2.1/notify",
+        "http://localhost/notify",
+        "http://user@127.0.0.1/notify",
+        "http://127.0.0.1/notify?token=inline",
+        "http://127.0.0.1/notify#fragment",
+        "http://127.0.0.1\\example.test/notify",
+    ],
+)
+def test_home_webhook_validates_loopback_url(config, url):
+    with pytest.raises(ValueError, match="literal loopback"):
+        alert_settings({"webhook": {"url": url, "token_file": str(config.config_dir / "token")}})
+
+
+def test_home_webhook_requires_owned_regular_token_file(config):
+    token = config.config_dir / "token"
+    token.write_text("fake-token")
+    token.chmod(0o644)
+    alias = config.config_dir / "token-link"
+    alias.symlink_to(token)
+    for path in (token, alias):
+        config.alerts = alert_settings(
+            {"webhook": {"url": "http://[::1]:4444/notify", "token_file": str(path)}}
+        )
+        assert AlertDelivery(config, None).config_status()["webhook"]["status"] == "degraded"
+
+
+def test_default_home_delivery_uses_ntfy_and_email_stays_available_for_monitoring(config):
+    config.alerts = {"ntfy": {}, "email": {}}
+    storage = Storage(config.state_dir)
+    delivery = AlertDelivery(config, storage)
+    with storage.db:
+        delivery.queue("notice", {"kind": "routine"}, 100)
+        delivery.queue("incident", {"kind": "down"}, 101)
+    rows = storage.db.execute("SELECT dedupe_key, channel FROM alert_outbox ORDER BY 1,2")
+    assert [tuple(row) for row in rows] == [
+        ("incident", "email"),
+        ("incident", "ntfy"),
+        ("notice", "ntfy"),
+    ]
+    storage.db.close()

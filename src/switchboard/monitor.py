@@ -7,24 +7,27 @@ import math
 import sqlite3
 import time
 from datetime import UTC, datetime
-from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from . import host_pressure, privacy_prompts
-from .alert_config import heartbeat_url
-from .auth import read_private
+from . import _monitor_probe, host_pressure, privacy_prompts
 from .errors import CapabilityError
-from .eventkit import EventKit
 from .execution import Execution
+from .names import known_name
 
 SYSTEM_PROBE = "@monitor"
 HOST_PRESSURE_PROBE = "host-pressure"
 PRIVACY_PROMPTS_PROBE = "privacy-prompts"
+CYCLE_PROBE = "monitor-cycle"
+STALE_INTERVALS = 5
 # Fresh volume reads have a hard budget and run outside the monitor cycle.
 PRIVACY_SAMPLE_S = 300
 PRIVACY_WAIT_S = 0.2
 MAX_AGENT_SILENCES = 3
+# A confirmed outage of a restartable service gets a few spaced restarts, then
+# stays with the owner's alert; launchd KeepAlive can't see a hung process.
+AUTO_RESTART_ATTEMPTS = 3
+AUTO_RESTART_SPACING_S = 900
 STATE_RANK = {"up": 0, "unknown": 1, "degraded": 2, "down": 3}
 
 
@@ -62,19 +65,40 @@ class Monitor:
         self.watches = watches
         self.board = board
         self.task = None
+        self.watchdog = None
+        self.auxiliary = {}
         self.lock = asyncio.Lock()
+        # Darwin's uptime clock excludes sleep even when other monotonic clocks
+        # include it. Comparing it to wall time detects a wake before the next cycle.
+        uptime_clock = getattr(time, "CLOCK_UPTIME_RAW", None)
+        self.clock = (
+            time.monotonic if uptime_clock is None else (lambda: time.clock_gettime(uptime_clock))
+        )
+        self.started_at = None
+        self.cycle_reference = None
+        self.clock_sample = None
+        self.grace_until = 0
+        self.heartbeat_clock = None
 
     async def start(self):
         if self.config.monitor["enabled"]:
+            self.started_at = time.time()
+            self.cycle_reference = self.clock()
+            self.clock_sample = (self.started_at, self.cycle_reference)
+            self.grace_until = self.cycle_reference
             self.task = asyncio.create_task(self.run())
+            self.watchdog = asyncio.create_task(self.watch_cycles())
 
     async def close(self):
         tasks = [
             t
             for t in (
                 self.task,
+                self.watchdog,
                 getattr(self, "privacy_task", None),
                 getattr(self, "privacy_reset_task", None),
+                getattr(self, "auto_restart_task", None),
+                *self.auxiliary.values(),
             )
             if t
         ]
@@ -86,33 +110,84 @@ class Monitor:
         while True:
             started = asyncio.get_running_loop().time()
             try:
-                await self.cycle()
+                await self.cycle(background=True)
             except Exception:
                 # A failed cycle must not silently end monitoring. Doctor reports age.
                 pass
             elapsed = asyncio.get_running_loop().time() - started
             await asyncio.sleep(max(0, self.config.monitor["interval_s"] - elapsed))
 
-    async def cycle(self):
+    async def watch_cycles(self):
+        while True:
+            await asyncio.sleep(self.config.monitor["interval_s"])
+            with contextlib.suppress(sqlite3.Error):
+                self.check_cycle(time.time())
+
+    def check_cycle(self, now):
+        if not self.cycle_health(now)[1]:
+            return
+        with self.db:
+            self.transition({"name": CYCLE_PROBE, "group": "host"}, "down", now, "cycle_stale")
+
+    def cycle_health(self, now):
+        interval = self.config.monitor["interval_s"]
+        if self.cycle_reference is None:
+            last = last_cycle_at(self.db)
+            reference = max(
+                (value for value in (last, self.started_at) if value is not None), default=None
+            )
+            age = max(0, now - reference) if reference is not None else None
+            return age, cycle_stale(self.config, reference, now)
+        # In-process elapsed time starts no earlier than this launch. Never use
+        # the persisted wall timestamp to age a cycle after a restart.
+        elapsed_now = self.clock()
+        wall_before, elapsed_before = self.clock_sample
+        wall_delta, elapsed_delta = now - wall_before, elapsed_now - elapsed_before
+        # Allow a wake or clock correction up to one interval for a fresh cycle.
+        if abs(wall_delta - elapsed_delta) > min(5, interval):
+            self.grace_until = elapsed_now + interval
+        self.clock_sample = (now, elapsed_now)
+        age = elapsed_now - self.cycle_reference
+        return age, elapsed_now >= self.grace_until and cycle_stale(self.config, 0, age)
+
+    async def pressure_sample(self):
+        try:
+            async with asyncio.timeout(15):
+                return await host_pressure.sample() or {"level": None}
+        except TimeoutError:
+            return {"level": None, "reason": "timeout"}
+        except (OSError, ValueError):
+            return {"level": None, "reason": "pressure_unavailable"}
+
+    async def cycle(self, *, background=False):
         async with self.lock:
             # Intentionally bypass the health TTL, but refresh its cache.
-            result = await self.probes.run()
-            pressure = await host_pressure.sample()
-            prompts = await self.privacy_sample(time.time())
+            result, pressure, prompts = await asyncio.gather(
+                self.probes.run(), self.pressure_sample(), self.privacy_sample(time.time())
+            )
             self.process(result["services"], time.time(), pressure=pressure, prompts=prompts)
             if prompts is not None:
                 self.schedule_privacy_reset()
+            self.schedule_auto_restarts(time.time())
             await self.heartbeat()
-            if self.watches:
-                try:
-                    await self.watches.evaluate()
-                except Exception:
-                    pass  # Watch storage/evaluation failures never end a monitor cycle.
-            if self.board:
-                try:
-                    await self.board.evaluate_things()
-                except Exception:
-                    pass  # Capture failures never end monitoring or its other work.
+        tasks = []
+        for name, callback in (
+            ("watches", self.watches.evaluate if self.watches else None),
+            ("board", self.board.evaluate_things if self.board else None),
+        ):
+            if callback is not None:
+                task = self.auxiliary.get(name)
+                if task is None or task.done():
+                    task = self.auxiliary[name] = asyncio.create_task(self.evaluate(callback))
+                tasks.append(task)
+        if not background:
+            await asyncio.gather(*tasks)
+
+    async def evaluate(self, callback):
+        try:
+            await callback()
+        except Exception:
+            pass  # Auxiliary failures never interrupt probe cycles.
 
     async def privacy_sample(self, now):
         """Consume each completed functional sample once, never count cached failures.
@@ -129,6 +204,7 @@ class Monitor:
                     reading = await privacy_prompts.sample(
                         self.config.monitor["privacy_volumes"],
                         log_detail=self.config.monitor["privacy_log_detail"],
+                        plex=self.config.backends.get("plex"),
                     )
                 except Exception:
                     reading = {"status": "unknown", "volumes": {}, "log": None}
@@ -166,6 +242,64 @@ class Monitor:
             task = self.privacy_reset_task = asyncio.create_task(create())
             task.add_done_callback(lambda _: setattr(self, "privacy_reset_task", None))
 
+    def schedule_auto_restarts(self, now):
+        settings = self.config.monitor["auto_restart"]
+        if (
+            not settings["enabled"]
+            or not self.board
+            or getattr(self, "auto_restart_task", None) is not None
+        ):
+            return
+        host = self.db.execute(
+            "SELECT status FROM monitor_state WHERE name=?", (SYSTEM_PROBE,)
+        ).fetchone()
+        if host and host["status"] == "down":
+            return  # Nothing answers: the Mac or its network is down, not one service.
+        tried = self.__dict__.setdefault("auto_restarts", {})
+        due = []
+        for service, config in self.config.services.items():
+            probe = config.get("probe")
+            if not config.get("restart") or not probe:
+                continue
+            row = self.db.execute("SELECT * FROM monitor_state WHERE name=?", (probe,)).fetchone()
+            # `alerted` marks a confirmed outage; a planned silence never sets it.
+            if not row or row["status"] != "down" or not row["alerted"]:
+                continue
+            if self.silenced(probe, now):
+                continue
+            # Key the budget on the outage start: each restart's silence opens a new
+            # incident id, so counting per incident would restart a dead service forever.
+            outage, attempts, last = tried.get(probe, (None, 0, 0))
+            if outage != row["down_since"]:
+                attempts, last = 0, 0
+            if attempts >= AUTO_RESTART_ATTEMPTS or now - last < AUTO_RESTART_SPACING_S:
+                continue
+            tried[probe] = (row["down_since"], attempts + 1, now)
+            due.append((service, row["incident_id"], row["down_since"]))
+        if not due:
+            return
+
+        async def restart():
+            for service, incident, since in due:
+                try:
+                    # Core enforces the delegated client's ops:restart scope, the
+                    # service's restart flag and cooldown, and audits the call.
+                    await self.board.core.call(
+                        settings["client"],
+                        "ops_service_restart",
+                        {
+                            "service": service,
+                            "reason": f"Automatic restart: not responding since "
+                            f"{local_time(since)}",
+                        },
+                        Execution.new("system", causation_id=incident),
+                    )
+                except Exception:
+                    pass  # The alert stays open; the next spaced attempt retries.
+
+        task = self.auto_restart_task = asyncio.create_task(restart())
+        task.add_done_callback(lambda _: setattr(self, "auto_restart_task", None))
+
     async def privacy_reset_ask(self, incident):
         # Durable asks, including closed asks for this incident, survive monitor restarts.
         for row in self.board.root_recipe_asks("privacy-reset"):
@@ -202,9 +336,10 @@ class Monitor:
             return
         ok = False
         try:
-            async with asyncio.timeout(5):
-                url = heartbeat_url(await asyncio.to_thread(read_private, Path(path), 2048))
-                data = await EventKit(self.config, timeout=4).call("net.probe", {"url": url})
+            data = await _monitor_probe.run(
+                "heartbeat", [self.config.backends["eventkit"], path], timeout_s=7
+            )
+            if data is not None:
                 code = data.get("http_status")
                 ok = (
                     not data.get("error")
@@ -221,6 +356,7 @@ class Monitor:
                     "INSERT OR REPLACE INTO monitor_meta VALUES (?, ?)",
                     (("last_heartbeat_at", time.time()), ("last_heartbeat_ok", int(ok))),
                 )
+            self.heartbeat_clock = self.clock()
 
     def storage_probes(self):
         health = getattr(self, "disk_health", None)
@@ -254,13 +390,21 @@ class Monitor:
                 )
             )
             self.transition(system, system_status, now)
+            cycle = self.db.execute(
+                "SELECT down_since FROM monitor_state WHERE name=?", (CYCLE_PROBE,)
+            ).fetchone()
+            if cycle and cycle[0] is not None:
+                self.transition({"name": CYCLE_PROBE, "group": "host"}, "up", now)
             if pressure is not None:
-                level, reason = host_pressure.severity(
-                    pressure["kernel_level"], pressure["load_per_core"]
-                )
+                level = pressure["level"]
+                reason = pressure.get("reason")
                 self.transition(
                     {"name": HOST_PRESSURE_PROBE, "group": "host", "pressure_detail": pressure},
-                    {"ok": "up", "busy": "degraded", "critical": "down", None: "unknown"}[level],
+                    "down"
+                    if reason == "timeout"
+                    else {"ok": "up", "busy": "degraded", "critical": "down", None: "unknown"}[
+                        level
+                    ],
                     now,
                     reason,
                     # This Mac often sits at the kernel's warning level while healthy:
@@ -287,16 +431,19 @@ class Monitor:
                         or (all_failed and not self.silenced(SYSTEM_PROBE, now)),
                     )
             # Retire removed probes without issuing stale recovery notices.
-            active = set(configs) | {SYSTEM_PROBE, HOST_PRESSURE_PROBE, PRIVACY_PROMPTS_PROBE}
-            active |= self.storage_probes()
+            active = self.probe_names() | {SYSTEM_PROBE}
             for row in self.db.execute("SELECT name FROM monitor_state").fetchall():
                 if row["name"] not in active:
                     self.db.execute("DELETE FROM monitor_state WHERE name=?", (row["name"],))
             self.db.execute(
                 "INSERT OR REPLACE INTO monitor_meta VALUES ('last_cycle_at', ?)", (now,)
             )
+        if self.cycle_reference is not None:
+            self.cycle_reference = self.clock()
 
     def failure_threshold(self, probe, reason):
+        if probe["name"] == CYCLE_PROBE:
+            return 1
         if probe["name"] == HOST_PRESSURE_PROBE:
             # N samples span N-1 intervals: never page before ten minutes at this cadence.
             return math.ceil(600 / self.config.monitor["interval_s"]) + 1
@@ -442,12 +589,22 @@ class Monitor:
         name = display_name(probe)
         since = local_time(state["down_since"])
         elapsed = duration(now - state["down_since"])
-        if "pressure_detail" in probe:
+        if probe["name"] == CYCLE_PROBE:
+            title = f"[{name}] [{'Recovered' if kind == 'recovery' else 'Stalled'}]"
+            body = (
+                "Switchboard is completing monitor cycles again."
+                if kind == "recovery"
+                else f"Switchboard has completed no monitor cycle in "
+                f"{duration(STALE_INTERVALS * self.config.monitor['interval_s'])}."
+            )
+        elif "pressure_detail" in probe:
             severity = "Critical" if state["status"] == "down" else "Warning"
             title = f"[{name}] [{'Recovered' if kind == 'recovery' else severity}]"
             body = (
                 f"Host pressure recovered after {elapsed}."
                 if kind == "recovery"
+                else "The host pressure probe exceeded its deadline."
+                if "kernel_level" not in probe["pressure_detail"]
                 else f"Host pressure has been elevated for {elapsed}, since {since}. "
                 f"Kernel level: {probe['pressure_detail']['kernel_level']}; "
                 f"load per core: {probe['pressure_detail']['load_per_core']}; "
@@ -458,8 +615,8 @@ class Monitor:
             body = (
                 f"macOS permission checks are answering again after {elapsed}."
                 if kind == "recovery"
-                else f"Fresh processes can't read external drives: macOS privacy checks "
-                f"have been stuck for {elapsed}, since {since}. "
+                else f"External drive reads or Plex playback have been failing for "
+                f"{elapsed}, since {since}. "
                 "Approve the reset in the Server app. This restarts privacy checks, with no reboot."
             )
             log = probe["privacy_detail"].get("log")
@@ -499,13 +656,17 @@ class Monitor:
             key += f":{now}"
         return self.delivery.queue(key, payload, now)
 
-    def validate_probe(self, name):
-        if name != "all" and name not in (
+    def probe_names(self):
+        return (
             {probe["name"] for probe in self.config.probes}
             | self.storage_probes()
-            | {HOST_PRESSURE_PROBE, PRIVACY_PROMPTS_PROBE}
-        ):
-            raise CapabilityError("invalid_arguments", "Unknown configured probe")
+            | {HOST_PRESSURE_PROBE, PRIVACY_PROMPTS_PROBE, CYCLE_PROBE}
+        )
+
+    def validate_probe(self, name):
+        if name == "all":
+            return name
+        return known_name(name, self.probe_names(), "probe", code="invalid_arguments")
 
     def silenced(self, name, now):
         if name == SYSTEM_PROBE:
@@ -529,7 +690,7 @@ class Monitor:
         return self._silence(name, 10, reason, client, system=True)
 
     def _silence(self, name, minutes, reason, client, now=None, *, system=False):
-        self.validate_probe(name)
+        name = self.validate_probe(name)
         now = time.time() if now is None else now
         if client != "owner" and not system:
             # Agents silence one service at a time, a few at most; muting everything is
@@ -570,19 +731,16 @@ class Monitor:
         }
 
     def unsilence(self, name):
-        self.validate_probe(name)
+        name = self.validate_probe(name)
         with self.db:
             self.db.execute("DELETE FROM monitor_silence WHERE name=?", (name,))
         return {"status": "ok", "probe": name}
 
     def status(self):
-        row = self.db.execute("SELECT value FROM monitor_meta WHERE key='last_cycle_at'").fetchone()
-        active = {row["name"] for row in self.config.probes if row.get("alert", True)} | {
-            SYSTEM_PROBE,
-            HOST_PRESSURE_PROBE,
-            PRIVACY_PROMPTS_PROBE,
+        last = last_cycle_at(self.db)
+        active = (self.probe_names() | {SYSTEM_PROBE}) - {
+            row["name"] for row in self.config.probes if not row.get("alert", True)
         }
-        active |= self.storage_probes()
         incidents = [
             {
                 "name": row["name"],
@@ -597,6 +755,7 @@ class Monitor:
             if row["name"] in active
         ]
         now = time.time()
+        _, stale = self.cycle_health(now)
         with self.db:
             self.db.execute("DELETE FROM monitor_silence WHERE until<=?", (now,))
         silences = [
@@ -612,15 +771,30 @@ class Monitor:
             "status": "ok",
             "silences": silences,
             "monitor_enabled": self.config.monitor["enabled"],
-            "heartbeat": heartbeat_status(self.config, self.db),
-            "last_cycle_at": row[0] if row else None,
+            "heartbeat": heartbeat_status(self.config, self.db, now=now, stale=stale),
+            "last_cycle_at": last,
+            "cycle_stale": stale,
+            "probes": sorted(self.probe_names()),
             "interval_s": self.config.monitor["interval_s"],
             "open_incidents": incidents,
             **self.delivery.status(),
         }
 
 
-def heartbeat_status(config, db=None):
+def last_cycle_at(db):
+    row = db.execute("SELECT value FROM monitor_meta WHERE key='last_cycle_at'").fetchone()
+    return row[0] if row else None
+
+
+def cycle_stale(config, last, now):
+    return config.monitor["enabled"] and (last is None or now - last > cycle_timeout(config))
+
+
+def cycle_timeout(config):
+    return STALE_INTERVALS * config.monitor["interval_s"]
+
+
+def heartbeat_status(config, db=None, *, now=None, stale=None):
     values = (
         dict(
             db.execute(
@@ -631,8 +805,13 @@ def heartbeat_status(config, db=None):
         if db is not None
         else {}
     )
+    ok = bool(values["last_heartbeat_ok"]) if "last_heartbeat_ok" in values else None
+    if ok:
+        if stale is None:
+            stale = cycle_stale(config, last_cycle_at(db), time.time() if now is None else now)
+        ok = not stale
     return {
         "configured": bool(config.monitor.get("heartbeat_url_file")),
-        "last_ok": bool(values["last_heartbeat_ok"]) if "last_heartbeat_ok" in values else None,
+        "last_ok": ok,
         "last_at": values.get("last_heartbeat_at"),
     }

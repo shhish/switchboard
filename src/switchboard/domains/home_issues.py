@@ -14,20 +14,8 @@ NULL_TEXT = {"type": ["string", "null"]}
 ISSUE_FIELDS = {
     "id": ISSUE_ID,
     "key": NULL_TEXT,
-    "kind": {
-        "type": "string",
-        "enum": [
-            "manual",
-            "battery",
-            "unreachable",
-            "no_state",
-            "write_failed",
-            "routine_failed",
-            "silent_sensor",
-            "stuck_sensor",
-            "scene_coverage",
-        ],
-    },
+    # Open-ended: a kind the engine adds later must not make the whole list unreadable.
+    "kind": string(64),
     "accessory_id": NULL_TEXT,
     "accessory_label": NULL_TEXT,
     "title": string(250),

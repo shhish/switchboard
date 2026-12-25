@@ -12,6 +12,10 @@ from .errors import CapabilityError
 from .names import canonical_name
 
 APPROVAL_ID_PATTERN = r"^apr_[0-9a-f]{32}$"
+FRESH_APPROVAL = (
+    "To request a fresh approval, call the original tool again without approval_id. "
+    "It will return approval_required."
+)
 
 
 def args_hash(arguments):
@@ -112,20 +116,24 @@ class Approvals:
         row = self.db.execute("SELECT * FROM approvals WHERE id=?", (approval_id,)).fetchone()
         if row is None:
             raise CapabilityError(
-                "approval_invalid", "Approval does not exist or is not accessible"
+                "approval_invalid",
+                f"Approval does not exist or is not accessible. {FRESH_APPROVAL}",
             )
         return self.canonical_record(dict(row))
 
     def pending_record(self, approval_id):
         if not isinstance(approval_id, str) or not re.fullmatch(APPROVAL_ID_PATTERN, approval_id):
             raise CapabilityError(
-                "approval_invalid", "Approval does not exist or is not accessible"
+                "approval_invalid",
+                f"Approval does not exist or is not accessible. {FRESH_APPROVAL}",
             )
         row = self.get(approval_id)
         if row["expires_at"] <= self.now():
-            raise CapabilityError("approval_expired", "Approval expired; request a new one")
+            raise CapabilityError("approval_expired", f"Approval expired. {FRESH_APPROVAL}")
         if row["status"] != "pending":
-            raise CapabilityError("approval_invalid", "Approval is already resolved or used")
+            raise CapabilityError(
+                "approval_invalid", f"Approval is already resolved or used. {FRESH_APPROVAL}"
+            )
         return row
 
     @staticmethod
@@ -159,7 +167,7 @@ class Approvals:
         elif (trusted and row["client"] != actor) or (not trusted and actor != "owner"):
             raise CapabilityError("approval_forbidden", "Cannot resolve another client's approval")
         if row["expires_at"] <= self.now():
-            raise CapabilityError("approval_expired", "Approval expired; request a new one")
+            raise CapabilityError("approval_expired", f"Approval expired. {FRESH_APPROVAL}")
         status = "approved" if approve else "denied"
         sql = (
             "UPDATE approvals SET status=?,resolved_at=? "
@@ -176,7 +184,9 @@ class Approvals:
                     current = self.pending_record(approval_id)
                     if expected != tuple(current[k] for k in ("client", "capability", "args_hash")):
                         raise CapabilityError("approval_mismatch", "Approval request changed")
-                raise CapabilityError("approval_invalid", "Approval is already resolved or used")
+                raise CapabilityError(
+                    "approval_invalid", f"Approval is already resolved or used. {FRESH_APPROVAL}"
+                )
         return {"status": status, "approval_id": approval_id}
 
     def consume(self, approval_id, client, capability, arguments):
@@ -190,7 +200,7 @@ class Approvals:
                 "approval_mismatch", "Approval does not match client, tool and arguments"
             )
         if row["expires_at"] <= self.now():
-            raise CapabilityError("approval_expired", "Approval expired; request a new one")
+            raise CapabilityError("approval_expired", f"Approval expired. {FRESH_APPROVAL}")
         with self.db:
             cursor = self.db.execute(
                 """UPDATE approvals SET status='used'
@@ -199,7 +209,8 @@ class Approvals:
             )
             if cursor.rowcount != 1:
                 raise CapabilityError(
-                    "approval_invalid", "Approval is not approved or was already used"
+                    "approval_invalid",
+                    f"Approval is not approved or was already used. {FRESH_APPROVAL}",
                 )
 
     def pending(self, caller):
