@@ -106,10 +106,12 @@ async def work(name, args):
             from switchboard.auth import read_private
 
             url = heartbeat_url(read_private(Path(url), 2048))
+        # A busy Mac answers late; the heartbeat has no other probe waiting on it.
+        timeout = 15 if name == "heartbeat" else 4
         try:
-            return await EventKit(SimpleNamespace(backends={"eventkit": settings}), timeout=4).call(
-                "net.probe", {"url": url}
-            )
+            return await EventKit(
+                SimpleNamespace(backends={"eventkit": settings}), timeout=timeout
+            ).call("net.probe", {"url": url})
         except CapabilityError as exc:
             error = {
                 "eventkit_timeout": "timeout",

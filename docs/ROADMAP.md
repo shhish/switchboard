@@ -27,6 +27,8 @@ Measured over 14 days of agent transcripts and the audit log.
   stands in for its drive, and Host Pressure recovers only after 30 calm minutes.
 - [x] `home_state_delete` removes a State that no routine or house rule names. Landing accepts
   fast-forward-only repositories, and the memory backlog note is weekly.
+- [x] The dead-man heartbeat keeps its own time, so a slow health cycle no longer reads as a
+  dead Mac. It still falls silent when no cycle finishes for five intervals.
 - [ ] A change-feed topic for media, once media-api can report changes.
 - [x] An outage that alerts can open one Slate card (`monitor.alert_cards`): reminders and
   recovery land on the same card, which closes itself unless an agent claimed it.

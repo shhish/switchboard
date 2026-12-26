@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 
 import pytest
 import yaml
@@ -11,7 +12,7 @@ from switchboard.alert_config import heartbeat_url, monitor_settings
 from switchboard.config import Config
 from switchboard.doctor import diagnose
 from switchboard.errors import CapabilityError
-from switchboard.monitor import heartbeat_status
+from switchboard.monitor import cycle_timeout, heartbeat_status
 
 from .net_helpers import ip
 
@@ -94,7 +95,7 @@ async def heartbeat(core, monkeypatch):
 
     class Helper:
         def __init__(self, config, timeout):
-            assert config.backends["eventkit"] == core.config.backends["eventkit"] and timeout == 4
+            assert config.backends["eventkit"] == core.config.backends["eventkit"] and timeout == 15
 
         async def call(self, method, args):
             # Prove processing committed before the ping.
@@ -112,7 +113,7 @@ async def heartbeat(core, monkeypatch):
     monkeypatch.setattr(core.probes, "run", probes)
 
     async def worker(name, args, *, timeout_s):
-        assert name == "heartbeat" and timeout_s == 7
+        assert name == "heartbeat" and timeout_s == 20
         try:
             return await _monitor_probe.work(name, args)
         except Exception:
@@ -202,6 +203,27 @@ async def test_heartbeat_private_file_and_target_validation(heartbeat, failure, 
     assert "PRIVATE" not in caplog.text and url not in caplog.text
 
 
+async def test_heartbeat_keeps_time_in_a_slow_cycle_and_stops_for_a_stuck_one(heartbeat):
+    core, _, _, calls, _ = heartbeat
+    core.config.monitor["enabled"] = True
+    monitor = core.monitor
+    now = [monitor.clock()]
+    monitor.clock = lambda: now[0]
+    monitor.cycle_reference, monitor.clock_sample = now[0], (time.time(), now[0])
+    # Nothing is claimed until a cycle has finished in this process.
+    assert not monitor.heartbeat_due()
+    await monitor.cycle()
+    assert len(calls) == 1 and not monitor.heartbeat_due()
+    now[0] += core.config.monitor["interval_s"]
+    assert monitor.heartbeat_due()
+    await monitor.heartbeat()
+    assert len(calls) == 2 and not monitor.heartbeat_due()
+    # No cycle finished within the stale limit: fall silent so the other machine alerts.
+    now[0] += cycle_timeout(core.config)
+    monitor.clock_sample, monitor.grace_until = (time.time(), now[0]), 0
+    assert not monitor.heartbeat_due()
+
+
 async def test_heartbeat_disabled_backend_or_unconfigured_does_not_send(heartbeat):
     core, _, _, calls, _ = heartbeat
     core.config.backends["eventkit"]["enabled"] = False
@@ -246,7 +268,7 @@ async def test_heartbeat_timeout_is_bounded_and_cancellation_propagates(heartbea
     with monkeypatch.context() as context:
 
         async def timeout(name, args, *, timeout_s):
-            assert timeout_s == 7
+            assert timeout_s == 20
             async with asyncio.timeout(0.05):
                 return await original(name, args, timeout_s=timeout_s)
 

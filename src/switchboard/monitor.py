@@ -126,6 +126,14 @@ class Monitor:
             await asyncio.sleep(self.config.monitor["interval_s"])
             with contextlib.suppress(sqlite3.Error):
                 self.check_cycle(time.time())
+            if self.heartbeat_due():
+                await self.heartbeat()
+
+    def heartbeat_due(self):
+        """A slow cycle must not read as a dead Mac, but a stuck one must fall silent."""
+        if self.heartbeat_clock is None or self.cycle_health(time.time())[1]:
+            return False
+        return self.clock() - self.heartbeat_clock >= self.config.monitor["interval_s"] / 2
 
     def check_cycle(self, now):
         if not self.cycle_health(now)[1]:
@@ -345,7 +353,7 @@ class Monitor:
         ok = False
         try:
             data = await _monitor_probe.run(
-                "heartbeat", [self.config.backends["eventkit"], path], timeout_s=7
+                "heartbeat", [self.config.backends["eventkit"], path], timeout_s=20
             )
             if data is not None:
                 code = data.get("http_status")
