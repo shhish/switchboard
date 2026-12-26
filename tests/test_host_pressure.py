@@ -162,8 +162,20 @@ async def test_cycle_threshold_reminder_recovery(
         clock[0] += config.monitor["reminder_hours"] * 3600
         await monitor.cycle()
         assert len(outbox(storage)) == 2
+        for _ in range(3):  # Swinging back and forth stays one quiet incident.
+            values["kernel"] = "1"
+            clock[0] += interval
+            await monitor.cycle()
+            assert not monitor.status()["open_incidents"]
+            values["kernel"] = "4"
+            clock[0] += interval
+            await monitor.cycle()
+        assert len(outbox(storage)) == 2
         values["kernel"] = "1"
         clock[0] += interval
+        await monitor.cycle()
+        assert len(outbox(storage)) == 2
+        clock[0] += monitor_module.PRESSURE_SETTLE_S
         await monitor.cycle()
         await monitor.cycle()
         assert [json.loads(row["payload"])["kind"] for row in outbox(storage)] == [
@@ -236,6 +248,8 @@ async def test_pressure_silence_and_status_tools(core, monkeypatch):
     assert len(outbox(core.storage)) == 1
     pressure = host_pressure.reading("1", (0.0,), 10, "total = 100M used = 97M")
     core.monitor.process([], 1960, pressure=pressure)
+    assert len(outbox(core.storage)) == 1
+    core.monitor.process([], 1960 + monitor_module.PRESSURE_SETTLE_S, pressure=pressure)
     assert [json.loads(row["payload"])["kind"] for row in outbox(core.storage)] == [
         "down",
         "recovery",

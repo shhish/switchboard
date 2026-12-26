@@ -23,6 +23,10 @@ Measured over 14 days of agent transcripts and the audit log.
 - [x] Phone pushes leave the alert outbox before email. Finished audit days are gzipped.
 - [x] When half the health checks time out together, those services are asked again a few at
   a time, so an overloaded Mac no longer reads as an outage. Drive cards say what is wrong.
+- [x] A disk missing from one slow scan keeps its open alert, a capped backup volume never
+  stands in for its drive, and Host Pressure recovers only after 30 calm minutes.
+- [x] `home_state_delete` removes a State that no routine or house rule names. Landing accepts
+  fast-forward-only repositories, and the memory backlog note is weekly.
 - [ ] A change-feed topic for media, once media-api can report changes.
 - [x] An outage that alerts can open one Slate card (`monitor.alert_cards`): reminders and
   recovery land on the same card, which closes itself unless an agent claimed it.

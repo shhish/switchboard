@@ -231,8 +231,10 @@ def validate_root(action, status):
         invalid("Root helper not installed")
     canonical = {"type": "run_as_root"}
     if "recipe" in action:
+        if "timeout" in action:
+            invalid("A recipe has its own timeout; leave timeout out (it is for steps)")
         if set(action) - {"type", "recipe", "args"}:
-            invalid()
+            invalid("A recipe takes only args")
         recipe = next((r for r in status["recipes"] if r["id"] == action["recipe"]), None)
         if recipe is None:
             invalid("Unknown root recipe")

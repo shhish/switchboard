@@ -20,6 +20,7 @@ HOST_PRESSURE_PROBE = "host-pressure"
 PRIVACY_PROMPTS_PROBE = "privacy-prompts"
 CYCLE_PROBE = "monitor-cycle"
 STALE_INTERVALS = 5
+PRESSURE_SETTLE_S = 1800
 # Fresh volume reads have a hard budget and run outside the monitor cycle.
 PRIVACY_SAMPLE_S = 300
 PRIVACY_WAIT_S = 0.2
@@ -463,6 +464,17 @@ class Monitor:
             return max(threshold, self.config.monitor["slow_failures_before_alert"])
         return threshold
 
+    def settling(self, state, previous, now):
+        """A loaded Mac swings between critical and fine every few minutes, and each swing
+        was a push (60 in one week). Pressure has recovered once it stays off critical."""
+        if state["name"] != HOST_PRESSURE_PROBE or not state["alerted"]:
+            return False
+        left = self.db.execute(
+            "SELECT MAX(at) FROM monitor_events WHERE name=? AND previous='down'",
+            (HOST_PRESSURE_PROBE,),
+        ).fetchone()[0]
+        return previous == "down" or (left is not None and now - left < PRESSURE_SETTLE_S)
+
     def reminder_seconds(self, probe):
         key = "storage_reminder_hours" if "storage_detail" in probe else "reminder_hours"
         return self.config.monitor[key] * 3600
@@ -530,10 +542,13 @@ class Monitor:
             if kind and not self.silenced(name, now) and self.notice(probe, state, kind, now):
                 state.update(alerted=1, last_alert_at=now)
                 self.alert_cards.notice(probe, state, kind, now, reason)
+        elif status == "up" and self.settling(state, previous, now):
+            pass  # The incident stays open, so the next spike is not news.
         elif status == "up":
             if state["down_since"] is not None and (state["alerted"] or state["notified"]):
                 self.emit("service.recovered", name)
-            if state["alerted"] or state["notified"]:
+            if row is None or state["alerted"] or state["notified"]:
+                # Without a row, an earlier incident may have been retired with its card open.
                 self.alert_cards.notice(probe, state, "recovery", now)
             if (state["alerted"] or state["notified"]) and self.config.monitor["recovery_alerts"]:
                 self.notice(probe, state, "recovery", now)
@@ -753,7 +768,7 @@ class Monitor:
         now = time.time()
         rows = self.db.execute(
             "SELECT name,status,down_since FROM monitor_state AS m "
-            "WHERE alerted=1 AND down_since IS NOT NULL AND NOT EXISTS "
+            "WHERE alerted=1 AND down_since IS NOT NULL AND status!='up' AND NOT EXISTS "
             "(SELECT 1 FROM monitor_silence AS s WHERE s.until>? "
             "AND (s.name=m.name OR s.name='all')) ORDER BY name",
             (now,),
@@ -786,7 +801,8 @@ class Monitor:
                 "consecutive_failures": row["consecutive_failures"],
             }
             for row in self.db.execute(
-                "SELECT * FROM monitor_state WHERE down_since IS NOT NULL ORDER BY name"
+                "SELECT * FROM monitor_state WHERE down_since IS NOT NULL AND status!='up' "
+                "ORDER BY name"
             )
             if row["name"] in active
         ]

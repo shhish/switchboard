@@ -17,6 +17,8 @@ from .monitor import (
 )
 
 CREATE_INTERVAL = 6 * 3600
+START_S = 15  # No new card work after this; the next cycle carries on.
+CARD_S = 60  # Several bounded Gitea calls. Cutting one mid-create can orphan an issue.
 # A busy Mac is weather, the monitor cannot report on itself, and a privacy wedge has its own ask.
 NO_CARD = {CYCLE_PROBE, HOST_PRESSURE_PROBE, PRIVACY_PROMPTS_PROBE}
 
@@ -100,22 +102,26 @@ class AlertCards:
         errors = 0
         async with self.lock:
             try:
-                # One shared budget even when many probes fail together.
-                async with asyncio.timeout(15):
-                    rows = self.db.execute(
-                        "SELECT * FROM monitor_alert_cards ORDER BY name"
-                    ).fetchall()
-                    for row in rows:
-                        if row["recovery_done"] or (
-                            row["recovered_at"] is None
-                            and row["handled_at"] is not None
-                            and row["handled_at"] >= row["notice_at"]
-                        ):
-                            continue
-                        try:
+                started = time.monotonic()
+                # Oldest work first, so one failing card cannot starve the others.
+                rows = self.db.execute(
+                    "SELECT * FROM monitor_alert_cards "
+                    "ORDER BY COALESCE(recovered_at, notice_at), name"
+                ).fetchall()
+                for row in rows:
+                    if row["recovery_done"] or (
+                        row["recovered_at"] is None
+                        and row["handled_at"] is not None
+                        and row["handled_at"] >= row["notice_at"]
+                    ):
+                        continue
+                    if time.monotonic() - started >= START_S:
+                        break
+                    try:
+                        async with asyncio.timeout(CARD_S):
                             await self.sync(dict(row), now)
-                        except Exception:
-                            errors += 1
+                    except Exception:
+                        errors += 1
             except Exception:
                 errors += 1
             finally:

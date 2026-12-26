@@ -203,6 +203,12 @@ class FakeHomeRelay:
             row["on"] = body["on"]
             return web.json_response(row)
 
+        async def delete_state(request):
+            sid = request.match_info["sid"]
+            self.writes.append(("DELETE", sid))
+            self.states = [s for s in self.states if s["id"] != sid]
+            return web.json_response({"deleted": sid})
+
         async def scenes(request):
             return web.json_response(self.scenes)
 
@@ -241,6 +247,7 @@ class FakeHomeRelay:
         app.router.add_post("/api/v1/scenes/{sid}/run", run_scene)
         app.router.add_get("/api/v1/states", states)
         app.router.add_put("/api/v1/states/{sid}", set_state)
+        app.router.add_delete("/api/v1/states/{sid}", delete_state)
         app.router.add_get("/api/v1/history/summary", summary)
         app.router.add_get("/api/v1/events", events)
         return app
@@ -627,6 +634,30 @@ steps:
     assert core.routines.paused()
     listing = await core.call("claude", "routines_list", {})
     assert listing["engine"]["paused"] is True
+
+
+async def test_state_delete_refuses_anything_still_named(home):
+    core, fake = home
+    fake.states.append({"id": "old-lamp", "name": "Old lamp", "kind": "switch", "on": False})
+
+    async def delete(ref):
+        return await core.call("claude", "home_state_delete", {"state": ref})
+
+    assert (await delete("routines-paused"))["error"]["code"] == "owner_required"
+    assert (await delete("Old lamp"))["error"]["code"] == "not_found"  # Exact ids only.
+    using = """
+routine: home.guests
+triggers: [manual]
+steps:
+  - state.set: {state: Guest mode, on: true}
+"""
+    assert (await core.call("claude", "routines_propose", {"yaml": using}))["status"] == "proposed"
+    refused = await delete("guest-mode")
+    assert refused["error"]["code"] == "blocked"
+    assert "home.guests" in refused["error"]["message"]
+    result = await delete("old-lamp")
+    assert result["deleted"]["name"] == "Old lamp"
+    assert [w for w in fake.writes if w[0] == "DELETE"] == [("DELETE", "old-lamp")]
 
 
 async def test_review_hardening(home):

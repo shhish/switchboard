@@ -751,3 +751,13 @@ async def test_expired_root_ask_closes_itself(root_api, monkeypatch):
     assert row["state"] == "withdrawn"
     assert "expired" in json.loads(row["spec"])["action"]["message"]
     assert not [c for c in fake["calls"] if c["op"] == "run"]
+
+
+def test_recipe_timeout_is_refused_by_name():
+    from switchboard import elevate
+    from switchboard.errors import CapabilityError
+
+    with pytest.raises(CapabilityError, match="recipe has its own timeout"):
+        elevate.validate_root(
+            {"type": "run_as_root", "recipe": "any", "timeout": 1200}, {"recipes": []}
+        )

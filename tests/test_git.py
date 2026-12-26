@@ -963,7 +963,7 @@ async def test_free_text_write_arguments_are_hashed_in_audit(git_api):
         ("ci_log", {"repo": "project", "job_id": 7, "lines": 401}),
         ("prs", {"limit": 51}),
         ("pr", {"repo": "project", "number": 0}),
-        ("pr_merge", {"repo": "project", "number": 1, "method": "fast-forward-only"}),
+        ("pr_merge", {"repo": "project", "number": 1, "method": "octopus"}),
         ("tag_create", {"repo": "project", "tag": "v1.2.3", "message": " "}),
     ],
 )
@@ -1745,6 +1745,24 @@ async def test_landing_uses_the_repository_merge_style(git_api, style, asked, ex
     assert result["status"] == "merged"
     merge = [c for c in writes(git_api) if c["path"].endswith("/merge")]
     assert merge[0]["payload"]["Do"] == expected
+
+
+async def test_landing_names_the_styles_a_repository_allows(git_api):
+    _, state, _ = git_api
+    state["pr"]["base"]["repo"] = {
+        **(state["pr"]["base"].get("repo") or {}),
+        "default_merge_style": "fast-forward-only",
+        "allow_merge_commits": False,
+        "allow_squash_merge": False,
+        "allow_rebase": False,
+        "allow_fast_forward_only_merge": True,
+    }
+    for tool in ("pr_land", "pr_merge"):
+        result = await call(git_api, tool, repo="project", number=1, method="rebase")
+        assert result["error"]["code"] == "invalid_arguments"
+        assert "allowed: fast-forward-only" in result["error"]["message"]
+    assert not writes(git_api)
+    assert (await land(git_api, method="fast-forward-only"))["status"] == "merged"
 
 
 async def test_pr_update_edits_only_the_given_fields_of_an_open_pr(git_api):

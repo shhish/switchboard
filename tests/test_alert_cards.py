@@ -224,3 +224,33 @@ async def test_drive_cards_say_what_is_wrong_with_the_drive(board_api, name, sta
     card = alert_issue(state)
     assert card["title"] == title
     assert "storage_status" in card["body"] and "ops_service_restart" not in card["body"]
+
+
+async def test_a_slow_card_finishes_and_the_rest_wait_their_turn(board_api, monkeypatch):
+    from switchboard import alert_cards
+
+    core, _, _ = board_api
+    monitor = setup(core)
+    with monitor.db:
+        for at, name in ((101, "b-second"), (100, "z-first")):
+            monitor.transition({"name": name}, "down", at, "refused")
+    done, clock = [], [0]
+    monkeypatch.setattr(alert_cards, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+
+    async def sync(row, now):
+        clock[0] += alert_cards.START_S + 1
+        done.append(row["name"])
+
+    monkeypatch.setattr(monitor.alert_cards, "sync", sync)
+    await monitor.alert_cards.evaluate(200)
+    assert done == ["z-first"]  # Slow, but never cut off, and no second one was started.
+
+
+async def test_recovery_closes_a_card_whose_state_was_retired(board_api):
+    core, state, _ = board_api
+    monitor = setup(core)
+    await transition(monitor, "down", 100)
+    with monitor.db:
+        monitor.db.execute("DELETE FROM monitor_state")
+    await transition(monitor, "up", 200)
+    assert alert_issue(state)["state"] == "closed"

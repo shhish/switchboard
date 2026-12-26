@@ -8,9 +8,9 @@
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![252 tools](https://img.shields.io/badge/tools-252-success?style=flat-square)
+![253 tools](https://img.shields.io/badge/tools-253-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#what-using-it-looks-like) · [Permissions](#permissions) · [Quick start](#quick-start) · [All 252 tools](docs/CAPABILITIES.md)
+[What it does](#what-it-can-do) · [See it](#what-using-it-looks-like) · [Permissions](#permissions) · [Quick start](#quick-start) · [All 253 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -18,7 +18,7 @@ I use Claude, Codex, ChatGPT and a couple of others, and I want all of them to b
 
 The usual way is to connect each app to each AI. For five of them that means doing the same setup five times, and again when the next one comes out. So I made one thing in the middle. Every AI connects to it, and it connects to everything I use.
 
-They all get the same 252 tools and the same rules, and it keeps a list of what each one did. For something like unlocking a door, it has to ask me first.
+They all get the same 253 tools and the same rules, and it keeps a list of what each one did. For something like unlocking a door, it has to ask me first.
 
 ## What using it looks like
 
@@ -50,7 +50,7 @@ Other things I can ask:
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 252 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 253 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -67,7 +67,7 @@ You don't need all of this. Turn on the ones you use. There's more about each on
 | **Servers**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts, logs, restarts and Homebrew updates for a Mac and a Raspberry Pi. |
 | **Disks**<br/><sub>`storage_*` · 3 tools</sub> | Free space, what fills a disk, days until full, and SMART warnings. |
 | **Movies and TV**<br/><sub>`media_*` · 18 tools</sub> | Plex, Seerr and Tautulli: find, request, continue, and see what is playing where. |
-| **Home**<br/><sub>`home_*` `routines_*` · 55 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
+| **Home**<br/><sub>`home_*` `routines_*` · 56 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
 | **Vacuum**<br/><sub>`vacuum_*` · 6 tools</sub> | A Roborock by room name: start, pause, dock, map, history and worn parts. |
 | **PlayStation**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; launch or close a game. |
 | **Music**<br/><sub>`music_*` · 16 tools</sub> | Apple Music library reports, playlists, smart playlists, artwork and playback. |

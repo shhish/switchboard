@@ -2,6 +2,7 @@
 
 import base64
 import json
+import re
 from contextlib import nullcontext
 from hashlib import sha256
 from urllib.parse import quote
@@ -913,6 +914,30 @@ def register(registry):
         )
         return {"status": "ok", "accessory": accessory(data)}
 
+    def state_users(core, row):
+        """Enabled or proposed routines, and the house model, that name this State."""
+        if core.routines is None:
+            raise CapabilityError("backend_disabled", "Routines are off; can't check who uses it")
+        # Any mention counts, even in a template: refusing too often is the safe mistake.
+        names = "|".join(re.escape(row[key].casefold()) for key in ("id", "name"))
+        named = re.compile(rf"(?<![\w-])(?:{names})(?![\w-])")
+
+        def mentions(value):
+            if isinstance(value, dict):
+                return any(mentions(v) for pair in value.items() for v in pair)
+            if isinstance(value, list):
+                return any(map(mentions, value))
+            return isinstance(value, str) and named.search(value.casefold()) is not None
+
+        users = {
+            v["routine"]
+            for v in core.routines.store.versions()
+            if v["status"] in ("active", "proposed", "disabled") and mentions(v["definition"])
+        }
+        if mentions(core.routines.house.model):
+            users.add("the house model")
+        return sorted(users)
+
     def check_pause_state(client, ref):
         """ "Routines paused" is the owner's off switch for every routine (from the
         Home app); agents and routines can't flip or recreate it."""
@@ -1033,3 +1058,32 @@ def register(registry):
             payload["resetAfter"] = args["reset_after_s"]
         data = await core.backends.request("home", "/states", payload=payload, method="POST")
         return {"status": "ok", "state": state(data)}
+
+    @registry.declare(
+        "home_state_delete",
+        "Delete a State",
+        "Delete a HomeRelay State (virtual switch or sensor). "
+        "Use when a State nothing uses should leave the Home app. Requires its exact id from "
+        "home_states. Refused while a routine or the house model names it. Apple Home "
+        "automations can't be checked: ask the owner first. Can't be undone. "
+        "Returns the deleted State.",
+        obj({"state": string(64)}, ("state",)),
+        scope="home:control",
+        tier="write",
+        service="home",
+        idempotent=False,
+        output_schema=output(deleted=state_row),
+        memory=MemorySubject("home", arg_keys=("state",), result_paths=("deleted.id",)),
+    )
+    async def delete_state(core, client, args):
+        check_pause_state(client, args["state"])
+        rows = await core.backends.get("home", "/states")
+        row = next((r for r in map(state, rows) if r["id"] == args["state"]), None)
+        if row is None:
+            raise CapabilityError("not_found", "No State with that id; see home_states")
+        check_pause_state(client, row["name"])
+        users = state_users(core, row)
+        if users:
+            raise CapabilityError("blocked", f"State still used by {', '.join(users[:5])}")
+        await core.backends.request("home", "/states/" + path_id(row["id"]), method="DELETE")
+        return {"status": "ok", "deleted": row}

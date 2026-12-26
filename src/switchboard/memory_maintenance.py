@@ -290,6 +290,8 @@ class MemoryMaintenance:
             if (
                 local.hour >= self.core.config.memory["digest_hour"]
                 and meta(self.db, "digest_day") != day
+                # A backlog that waits for the owner is a weekly note, not a daily push.
+                and now - float(meta(self.db, "last_digest_at") or 0) >= 6.5 * 86400
             ):
                 self.digest(now, day)
 

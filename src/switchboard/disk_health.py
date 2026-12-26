@@ -359,6 +359,7 @@ class DiskHealth:
         if mounts is None:
             raise CapabilityError("backend_down", "Mount discovery unavailable")
         stores = {}
+        capacity = {}
         physical_ids = {}
         for disk in physical.get("AllDisksAndPartitions", [])[:64]:
             for partition in disk.get("Partitions", [])[:128]:
@@ -373,6 +374,7 @@ class DiskHealth:
                         disk["DeviceIdentifier"],
                         partition.get("DiskUUID") or identifier,
                     )
+                    capacity[container] = number(info.get("TotalSize") or info.get("Size"))
         containers, volumes = {}, []
         for mount in mounts[:4096]:
             path, device, fs = mount["mount"], mount["device"], mount["fs"]
@@ -413,6 +415,10 @@ class DiskHealth:
             total, free, readonly, available, time_machine = usage
             if not 0 < total < 10**20 or not 0 <= free <= total or readonly:
                 continue
+            # A volume with a quota (a capped Time Machine backup) reports the quota as its
+            # size. It must never stand in for its drive: on 2026-12-25 a 600 GB cap on an
+            # 8 TB drive read as "95% used" whenever the drive's main volume was slow.
+            capped = total < 0.9 * (capacity.get(container) or 0)
             # macOS frees purgeable space (Time Machine local snapshots, caches) on
             # demand, so judge fill on what it reports as available for important use.
             purgeable = 0
@@ -444,8 +450,9 @@ class DiskHealth:
             if tracks_trash(path):
                 row["trash_bytes"] = await self.filesystem("trash", path)
             volumes.append(row)
-            if label not in containers or path == "/System/Volumes/Data":
+            if not capped and (label not in containers or path == "/System/Volumes/Data"):
                 containers[label] = {**row, "id": container or identifier}
+        volumes = [v for v in volumes if v["label"] in containers]
         for row in volumes:
             peers = [
                 v["mount"] for v in volumes if v["label"] == row["label"] and v["id"] != row["id"]
@@ -543,9 +550,18 @@ class DiskHealth:
             if host is not None and row["host"] != host:
                 continue
             payload = json.loads(row["payload"])
-            names.update("storage:" + c["label"] for c in payload["containers"])
-            names.update("smart:" + d["health_id"] for d in payload["disks"])
+            names.update(probes_in(payload), payload.get("seen", {}))
         return names
+
+    def seen(self, host, payload, now):
+        """When each disk last answered, for a day. One slow diskutil reply leaves a disk out
+        of a scan; forgetting it would drop its open alert and send the same one again."""
+        row = self.db.execute(
+            "SELECT payload FROM storage_inventory WHERE host=?", (host,)
+        ).fetchone()
+        previous = json.loads(row[0]).get("seen", {}) if row else {}
+        recent = {name: at for name, at in previous.items() if 0 <= now - at < DAY}
+        return recent | dict.fromkeys(probes_in(payload), now)
 
     def evaluate(self, payload, now):
         monitor = self.core.monitor
@@ -672,7 +688,7 @@ class DiskHealth:
             with self.db:
                 self.db.execute(
                     "INSERT OR REPLACE INTO storage_inventory VALUES (?, ?, ?)",
-                    (host, now, json.dumps(payload)),
+                    (host, now, json.dumps({**payload, "seen": self.seen(host, payload, now)})),
                 )
                 if self.core.config.monitor["enabled"]:
                     self.evaluate(payload, now)
@@ -701,11 +717,13 @@ class DiskHealth:
             self.refreshing.add(host)
             task = asyncio.create_task(self.background_refresh(host))
             task.add_done_callback(lambda _: self.refreshing.discard(host))
+        payload = json.loads(row[1])
+        payload.pop("seen", None)
         return {
             "status": "ok",
             "host": host,
             "sampled_at": row[0],
-            **json.loads(row[1]),
+            **payload,
             "alerts": self.alerts(host),
         }
 
@@ -731,6 +749,12 @@ class DiskHealth:
                     await self.status(host, now=now)
             except Exception:  # noqa: BLE001 - one host's failure must not skip the rest
                 continue  # A failed read is never a fabricated recovery or a zero sample.
+
+
+def probes_in(payload):
+    return ["storage:" + c["label"] for c in payload["containers"]] + [
+        "smart:" + d["health_id"] for d in payload["disks"]
+    ]
 
 
 def below_floor(row, floor_gb, recovering):

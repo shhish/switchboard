@@ -17,6 +17,7 @@ REPO = string(201)
 REF = {**string(256), "pattern": r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$"}
 REF_EXACT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*")
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 50}
+METHOD = {"type": "string", "enum": ["merge", "squash", "rebase", "fast-forward-only"]}
 STATE = {"type": "string", "enum": ["success", "failure", "pending", "no_checks", "unknown"]}
 RUN_FIELDS = {
     "id": ID,
@@ -355,7 +356,7 @@ def register(registry):
         {
             "repo": REPO,
             "number": ID,
-            "method": {"type": "string", "enum": ["merge", "squash", "rebase"]},
+            "method": METHOD,
             "delete_branch": B,
             "allow_no_checks": B,
         },
@@ -432,7 +433,7 @@ def register_land(registry):
                 "number": ID,
                 "flake_retries": {"type": "integer", "minimum": 0, "maximum": 2},
                 "timeout_s": {"type": "integer", "minimum": 60, "maximum": 3600},
-                "method": {"type": "string", "enum": ["merge", "squash", "rebase"]},
+                "method": METHOD,
                 "delete_branch": B,
                 "allow_no_checks": B,
             },

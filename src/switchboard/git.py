@@ -67,6 +67,31 @@ async def bounded_map(function, rows):
     return await asyncio.gather(*(one(row) for row in rows))
 
 
+MERGE_STYLES = {
+    "merge": "allow_merge_commits",
+    "squash": "allow_squash_merge",
+    "rebase": "allow_rebase",
+    "fast-forward-only": "allow_fast_forward_only_merge",
+}
+
+
+def merge_style(asked, data):
+    """The style asked for if the repository allows it, else the repository's own default.
+    A mirrored repository allows only fast-forwards: a merge commit would go public."""
+    settings = data["base"].get("repo") or {}
+    if asked is None:
+        style = settings.get("default_merge_style")
+        return style if style in MERGE_STYLES else "merge"
+    if settings.get(MERGE_STYLES[asked]) is False:
+        allowed = [name for name, flag in MERGE_STYLES.items() if settings.get(flag) is True]
+        raise CapabilityError(
+            "invalid_arguments",
+            f"This repository does not allow method {asked}; "
+            f"allowed: {', '.join(allowed) or 'none'}. Leave method out for its default",
+        )
+    return asked
+
+
 class Git:
     sleep = staticmethod(asyncio.sleep)
     clock = staticmethod(time.monotonic)
@@ -731,12 +756,7 @@ class Git:
                 "This repository runs CI on pull requests; wait for its checks instead of "
                 "allow_no_checks",
             )
-        # A mirrored repository allows only fast-forwards: a merge commit would go public.
-        method = args.get("method")
-        if method is None:
-            method = (data["base"].get("repo") or {}).get("default_merge_style")
-        if method not in ("merge", "squash", "rebase", "fast-forward-only"):
-            method = "merge"
+        method = merge_style(args.get("method"), data)
         await self.api.request(
             path + "/merge",
             payload={
@@ -792,11 +812,11 @@ class Git:
         """Validate before accepting the job; the job itself never raises."""
         repo = self.repo(args["repo"])
         self.require_write(repo)
-        row = self.pr_row(
-            repo, mapping(await self.api.request(self.path(repo) + f"/pulls/{args['number']}"))
-        )
+        data = mapping(await self.api.request(self.path(repo) + f"/pulls/{args['number']}"))
+        row = self.pr_row(repo, data)
         if row["state"] != "open" or row["draft"] or row["merged"]:
             raise CapabilityError("git_merge_denied", "PR must be open and not a draft")
+        merge_style(args.get("method"), data)
         return repo
 
     async def land(self, args, *, pressure=None, progress=None):

@@ -223,9 +223,9 @@ def register(registry):
             (
                 "Root command approval on this Mac. Use when a task needs root; prefer a listed "
                 "recipe. Requires elevate:request, installed helper and allowlisted card; supply "
-                "recipe/args or 1-5 argv steps, reason and optional timeout 5-7200s. Returns a "
-                "destructive confirm ask with exact bytes for the paired phone to sign. Wait with "
-                "board_ask_wait; only the helper executes."
+                "recipe/args, or 1-5 argv steps sharing one optional timeout (5-7200s), "
+                "with slow evidence asked separately; and a reason. Returns a confirm ask for the "
+                "paired phone to sign. Wait with board_ask_wait."
             ),
             {
                 "card": CARD_REF,

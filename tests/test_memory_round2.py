@@ -279,6 +279,10 @@ async def test_digest_daily_channels_open_only_and_config_hour(memory2):
     assert "Review: sb memory review" in message["body"] and "x" * 121 not in message["body"]
     with memory2.storage.db:
         memory2.memory.maintenance.maintain(local_day(offset=2, hour=12))
+    # The same backlog is a weekly note, not a daily push.
+    assert memory2.storage.db.execute("SELECT count(*) FROM alert_outbox").fetchone()[0] == 2
+    with memory2.storage.db:
+        memory2.memory.maintenance.maintain(local_day(offset=8, hour=12))
     assert memory2.storage.db.execute("SELECT count(*) FROM alert_outbox").fetchone()[0] == 4
     assert doctor(memory2.storage.db)["last_digest_at"] is not None
 

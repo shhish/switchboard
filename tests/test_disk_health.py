@@ -273,6 +273,69 @@ async def test_alerts_hysteresis_silence_and_monitor_preservation(disks):
         core.monitor.validate_probe("smart:disk123")
 
 
+async def test_a_disk_missing_from_one_scan_keeps_its_alert(disks):
+    core, health, _, _, _ = disks
+    core.config.monitor["enabled"] = True
+    queued = []
+    core.alerts.queue = lambda *args: queued.append(args) or True
+    result = await health.status(now=100000)
+    archive = next(c for c in result["containers"] if c["container_id"] == "disk10")
+    name = "storage:" + archive["label"]
+    assert len(queued) == 1
+    filesystem = health.filesystem
+
+    async def slow(kind, path=None):
+        lost = {archive["mount"], *archive["shares_space_with"]}
+        return None if kind == "usage" and path in lost else await filesystem(kind, path)
+
+    health.filesystem = slow
+    result = await health.status(now=100000 + HOUR)
+    assert name not in {"storage:" + c["label"] for c in result["containers"]}
+    assert "seen" not in result and "seen" not in await health.recent_status(now=100060 + HOUR)
+    core.monitor.process([], 100010 + HOUR)
+    assert name in {a["name"] for a in health.alerts("mac")}
+    health.filesystem = filesystem
+    await health.status(now=100000 + 2 * HOUR)
+    assert len(queued) == 1  # Still the same incident, so nothing is sent twice.
+    health.filesystem = slow
+    await health.status(now=100000 + 2 * HOUR + DAY)
+    core.monitor.process([], 100010 + 2 * HOUR + DAY)
+    assert name not in core.monitor.probe_names()  # A disk that left for good is let go.
+
+
+async def test_a_capped_volume_never_stands_in_for_its_drive(disks):
+    _, health, _, _, _ = disks
+    result = await health.status(now=100000)
+    archive = next(c for c in result["containers"] if c["container_id"] == "disk10")
+    capped = archive["shares_space_with"][0]
+    filesystem, runner = health.filesystem, health.runner
+
+    async def sized(argv, **kwargs):
+        code, stdout, stderr = await runner(argv, **kwargs)
+        if argv[:2] == [hostcmd.DISKUTIL, "info"]:
+            info = plistlib.loads(stdout.encode())
+            if info.get("APFSContainerReference") == "disk10":
+                stdout = plistlib.dumps({**info, "TotalSize": 1000 * 1024**3}).decode()
+        return code, stdout, stderr
+
+    async def quota(kind, path=None, main=True):
+        if kind == "usage" and path == capped:
+            return 75 * 1024**3, 3 * 1024**3, False, None, True
+        if kind == "usage" and not main and path in {archive["mount"], *others}:
+            return None
+        return await filesystem(kind, path)
+
+    others = set(archive["shares_space_with"]) - {capped}
+    health.runner, health.filesystem = sized, quota
+    result = await health.status(now=200000)
+    row = next(c for c in result["containers"] if c["container_id"] == "disk10")
+    assert row["total_bytes"] == 1000 * 1024**3 and capped in row["shares_space_with"]
+    health.filesystem = lambda kind, path=None: quota(kind, path, main=False)
+    result = await health.status(now=300000)
+    assert "disk10" not in {c["container_id"] for c in result["containers"]}
+    assert capped not in {v["mount"] for v in result["volumes"]}
+
+
 async def test_free_space_floors_keep_big_disks_quiet(disks):
     core, health, _, _, _ = disks
     core.config.monitor["enabled"] = True
