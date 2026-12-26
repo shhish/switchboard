@@ -547,6 +547,8 @@ def inventory_page(homes, args):
             matched = 0
             for item_index, row in enumerate(rows):
                 item = inventory_row(row, keys)
+                if kind == "accessories" and args.get("states"):
+                    item["state"] = accessory(row)["state"]
                 if kind == "accessories" and not all(
                     value in (row.get(field) or "").casefold()
                     if field == "name"
@@ -692,9 +694,16 @@ def register(registry):
         "home_list",
         "List home",
         "Apple Home inventory. Use when finding homes, rooms, lights, other accessories or "
-        "scenes. Requires Home read access. Accepts room and category filters, a name search "
-        "and a cursor. Returns compact records, stable IDs, counts and a cursor for more.",
-        obj({**{key: string(200) for key in HOME_FILTERS}, "cursor": string(800)}),
+        "scenes, or what is on right now. Requires Home read access. Accepts room and category "
+        "filters, a name search, a cursor, and states: true for each accessory's current state "
+        "in the same call. Returns compact records, stable IDs, counts and a cursor for more.",
+        obj(
+            {
+                **{key: string(200) for key in HOME_FILTERS},
+                "states": {"type": "boolean"},
+                "cursor": string(800),
+            }
+        ),
         scope="home:read",
         service="home",
         max_result_chars=180_000,

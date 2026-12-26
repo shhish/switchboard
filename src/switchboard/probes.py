@@ -19,6 +19,7 @@ def is_lan(url):
 
 PROBE_TIMEOUT_S = 3
 CACHE_TTL_S = 15
+RECHECK_AT_ONCE = 5
 
 
 class HealthProbes:
@@ -62,6 +63,7 @@ class HealthProbes:
         services = await asyncio.gather(
             *(self.bounded_probe(probe) for probe in self.config.probes)
         )
+        services = await self.recheck(services)
         services.sort(key=lambda row: (row["group"], row["name"]))
         self.cached = {
             "status": "ok",
@@ -82,6 +84,25 @@ class HealthProbes:
             self.statuses = statuses
             self.changed()
         return self.cached
+
+    async def recheck(self, services):
+        """When half the services or more time out together, ask those again, a few at a time.
+
+        An overloaded Mac did that on 2026-12-25: 28 of 29 read as down while each answered a
+        direct request in milliseconds. A real outage fails the second time too."""
+        late = [i for i, row in enumerate(services) if row.get("reason") == "timeout"]
+        if len(late) < 3 or len(late) * 2 < len(services):
+            return services
+        limit = asyncio.Semaphore(RECHECK_AT_ONCE)
+
+        async def again(index):
+            async with limit:
+                return index, await self.bounded_probe(self.config.probes[index])
+
+        services = list(services)
+        for index, row in await asyncio.gather(*(again(i) for i in late)):
+            services[index] = row
+        return services
 
     async def bounded_probe(self, probe):
         started = monotonic()

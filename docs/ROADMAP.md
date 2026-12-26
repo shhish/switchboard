@@ -21,6 +21,8 @@ Measured over 14 days of agent transcripts and the audit log.
 - [x] `git_pr_update` edits a PR's title or body. CI waits and release tags accept a
   branch, a tag or a shortened SHA.
 - [x] Phone pushes leave the alert outbox before email. Finished audit days are gzipped.
+- [x] When half the health checks time out together, those services are asked again a few at
+  a time, so an overloaded Mac no longer reads as an outage. Drive cards say what is wrong.
 - [ ] A change-feed topic for media, once media-api can report changes.
 - [x] An outage that alerts can open one Slate card (`monitor.alert_cards`): reminders and
   recovery land on the same card, which closes itself unless an agent claimed it.

@@ -287,7 +287,8 @@ Orb cards currently notify only; a card answer is not an implemented grant.
 When a disk is full, run `storage_breakdown` (`ops:diagnose`) before deleting
 anything. Use a local `storage_status` label, depth 1–3 (default 2), limit 5–30
 (default 15), and optional refresh. Wait for the returned job with `sb wait job <id>`; a
-second request during a scan returns the running job ID. Results cache for an
+second request during a scan returns the running job ID. `host_busy` means
+the Mac is critically loaded: wait, do not work around it with `du`. Results cache for an
 hour. It reports allocated bytes, biggest folders at each depth and files at
 least 1 GiB. Protected home paths and nested mounts appear in `not_scanned`;
 partial scans report a budget reason and errors are counts only. APFS clones

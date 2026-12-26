@@ -560,3 +560,34 @@ def test_governor_pressure_fits_the_host_snapshot_schema(tmp_path, monkeypatch):
     pressure = host_pressure.reading("2", (300.0,), 10, "total = 1.00G used = 0.10G")
     assert pressure["source"] == "governor"
     validate(pressure, SNAPSHOT["properties"]["pressure"], "pressure")
+
+
+@pytest.mark.parametrize(
+    ("late", "answers_later", "down"),
+    [(8, True, 0), (8, False, 8), (4, True, 4)],
+)
+async def test_mass_timeouts_are_asked_again_before_they_count(
+    core, monkeypatch, late, answers_later, down
+):
+    core.config.probes = [{"name": f"s{i}"} for i in range(10)]
+    asked, running, most = {}, 0, 0
+
+    async def probe(item):
+        nonlocal running, most
+        name = item["name"]
+        asked[name] = asked.get(name, 0) + 1
+        row = {"name": name, "group": "", "status": "up", "latency_ms": 1}
+        if asked[name] == 2:
+            running += 1
+            most = max(most, running)
+            await asyncio.sleep(0)
+            running -= 1
+        if int(name[1:]) < late and (asked[name] == 1 or not answers_later):
+            row.update(status="down", reason="timeout")
+        return row
+
+    monkeypatch.setattr(core.probes, "bounded_probe", probe)
+    result = await core.probes.run()
+    assert result["summary"]["down"] == down
+    assert [row["name"] for row in result["services"]] == [f"s{i}" for i in range(10)]
+    assert most <= 5 and max(asked.values()) == (2 if late == 8 else 1)

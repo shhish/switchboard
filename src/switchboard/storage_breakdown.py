@@ -1,20 +1,19 @@
 """Bounded, privacy-safe allocated-space scans of configured local roots."""
 
-import asyncio
 import heapq
 import json
 import os
 import stat
-import threading
 import time
 from pathlib import Path
 
+from . import _monitor_probe, host_pressure
 from .errors import CapabilityError
 from .mounts import mounted_volumes
 
 HOUR = 3600
-MAX_SECONDS = 90
-MAX_ENTRIES = 3_000_000
+MAX_SECONDS = 600
+MAX_ENTRIES = 20_000_000
 GIB = 1024**3
 DATA_ROOT = Path("/System/Volumes/Data")
 PROTECTED = (
@@ -66,9 +65,22 @@ def open_root(path):
         raise
 
 
-def scan(roots, depth, limit, mounts, home, cancelled, *, clock=time.monotonic):
-    """Worker owns no SQLite state. Cancellation is checked before every entry/open."""
-    started = clock()
+def in_worker(args):
+    """Runs in its own low-priority process: walking millions of files inside the service
+    starved its event loop, and cancelling is simply ending the process."""
+    os.nice(10)
+    return scan(
+        [Path(root) for root in args["roots"]],
+        args["depth"],
+        args["limit"],
+        args["mounts"],
+        Path(args["home"]),
+    )
+
+
+def scan(roots, depth, limit, mounts, home, *, clock=time.monotonic):
+    """Each root gets an equal share of the time left, so one huge folder cannot use it all."""
+    started = share_ends = clock()
     # Darwin's Data firmlink can expose the same home under two absolute paths.
     homes = {home}
     if home.is_relative_to(DATA_ROOT):
@@ -79,14 +91,12 @@ def scan(roots, depth, limit, mounts, home, cancelled, *, clock=time.monotonic):
     mount_paths = {Path(row["mount"]) for row in mounts}
     folders, files, skipped = {}, [], set()
     scanned = errors = entries = 0
-    reason = None
+    reason = partial = None
 
     def budget():
-        if cancelled.is_set():
-            return "cancelled"
         if entries >= MAX_ENTRIES:
             return "entry budget"
-        if clock() - started >= MAX_SECONDS:
+        if clock() >= share_ends:
             return "time budget"
         return None
 
@@ -112,15 +122,13 @@ def scan(roots, depth, limit, mounts, home, cancelled, *, clock=time.monotonic):
             elif item > files[0]:
                 heapq.heapreplace(files, item)
 
-    # Overlapping roots would double-count whole subtrees. Keep the widest first.
-    roots = sorted(set(roots), key=lambda p: (len(p.parts), str(p)))
-    accepted = []
-    for root in roots:
-        if not any(root.is_relative_to(p) for p in accepted):
-            accepted.append(root)
-    for root in accepted:
-        if reason := budget():
-            break
+    # Overlapping roots would double-count whole subtrees: keep the widest, in the given order.
+    roots = list(dict.fromkeys(roots))
+    accepted = [r for r in roots if not any(r != p and r.is_relative_to(p) for p in roots)]
+    for index, root in enumerate(accepted):
+        now = clock()
+        share_ends = now + (started + MAX_SECONDS - now) / (len(accepted) - index)
+        reason = None
         if protected_path(root):
             skipped.add(display(root, home))
             continue
@@ -244,7 +252,9 @@ def scan(roots, depth, limit, mounts, home, cancelled, *, clock=time.monotonic):
                     if len(heap) > limit:
                         heapq.heappop(heap)
         if reason:
-            break
+            partial = partial or f"{reason} in {display(root, home)}"
+            if entries >= MAX_ENTRIES:
+                break
     return {
         "folders": [
             row(Path(path), Path(root), level, size)
@@ -256,8 +266,8 @@ def scan(roots, depth, limit, mounts, home, cancelled, *, clock=time.monotonic):
             for size, path, root in sorted(files, reverse=True)
         ],
         "scanned_bytes": scanned,
-        "partial": reason is not None,
-        "reason": reason,
+        "partial": partial is not None,
+        "reason": partial,
         "errors": errors,
         "not_scanned": sorted(skipped),
     }
@@ -269,6 +279,7 @@ class StorageBreakdown:
         self.db = core.storage.db
         self.running = None
         self.mounts = mounted_volumes
+        self.pressure = host_pressure.sample
 
     async def request(self, client, args):
         self.core.disk_health.enabled()
@@ -294,6 +305,12 @@ class StorageBreakdown:
             ]
             result["files"] = result["files"][:limit]
             return {"status": "ok", "limit": limit, **result}
+        # At critical load health checks already time out, and a scan adds to it (measured on
+        # 2026-12-25) for a partial answer. A cached result above is still served.
+        if (await self.pressure())["level"] == "critical":
+            raise CapabilityError(
+                "host_busy", "The Mac is critically loaded; scan again when ops_capacity is calmer"
+            )
         # Use the existing sample only. This operation never refreshes disks or SMART.
         inventory = self.db.execute(
             "SELECT sampled_at,payload FROM storage_inventory WHERE host='mac'"
@@ -305,12 +322,13 @@ class StorageBreakdown:
         volume = next((v for v in volumes if v.get("role") == "data"), volumes[0])
         home = Path.home()
         defaults = (
+            # Home is by far the largest, so it goes last and gets all the time left over.
             [
-                home,
                 Path("/private/var/folders"),
                 Path("/private/tmp"),
                 Path("/Library/Caches"),
                 Path("/opt"),
+                home,
             ]
             if volume.get("role") == "data"
             else [Path(volume["mount"])]
@@ -321,14 +339,21 @@ class StorageBreakdown:
         ]
 
         async def operation(job_id):
-            stop = threading.Event()
-            worker = None
             try:
-                mounts = self.mounts()
-                worker = asyncio.create_task(
-                    asyncio.to_thread(scan, roots, depth, limit, mounts, home, stop)
+                result = await _monitor_probe.run(
+                    "storage-breakdown",
+                    {
+                        "label": label,
+                        "roots": [str(root) for root in roots],
+                        "depth": depth,
+                        "limit": limit,
+                        "mounts": self.mounts(),
+                        "home": str(home),
+                    },
+                    timeout_s=MAX_SECONDS + 60,
                 )
-                result = await asyncio.shield(worker)
+                if result is None:
+                    raise RuntimeError("Breakdown worker failed")
                 result.update(
                     label=label,
                     used_bytes=volume["used_bytes"],
@@ -343,12 +368,7 @@ class StorageBreakdown:
                     )
                 return {"status": "ok", "limit": limit, **result}
             finally:
-                stop.set()
-                try:
-                    if worker is not None:
-                        await asyncio.shield(worker)
-                finally:
-                    self.running = None
+                self.running = None
 
         self.running = self.core.jobs.submit("storage_breakdown", client, operation)
         handle = self.running

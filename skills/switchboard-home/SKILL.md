@@ -3,7 +3,8 @@ name: switchboard-home
 description: Inspect and control Apple Home through HomeRelay and a Roborock vacuum through its loopback bridge. Use Switchboard policy and exact approvals for sensitive Home devices.
 ---
 
-Use `home_list` to find homes, rooms, accessories and scenes. Filter accessories
+Use `home_list` to find homes, rooms, accessories and scenes. Add `states: true` to see
+what is on, open or locked in the same call instead of one `home_get` each. Filter accessories
 by `room` or `category` (case-insensitive exact matches), or by a partial
 `name`. The compact listing gives IDs, names, rooms, categories and reachability.
 When `truncated` is true, pass the returned `cursor` with the same filters.

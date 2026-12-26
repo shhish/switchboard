@@ -204,3 +204,23 @@ async def test_recovery_cards_work_with_phone_recovery_off(board_api):
     card = alert_issue(state)
     assert card["state"] == "closed"
     assert "Recovered at" in state["comments"][card["number"]][-1]["body"]
+
+
+@pytest.mark.parametrize(
+    ("name", "status", "title"),
+    [
+        ("storage:disk-1", "down", "Alert: Backups is almost full"),
+        ("storage:disk-1", "degraded", "Alert: Backups is filling up"),
+        ("smart:disk-1", "down", "Alert: Backups reports a drive health problem"),
+    ],
+)
+async def test_drive_cards_say_what_is_wrong_with_the_drive(board_api, name, status, title):
+    core, state, _ = board_api
+    monitor = setup(core)
+    incident = {"incident_id": "i1", "down_since": 100, "status": status}
+    with monitor.db:
+        monitor.alert_cards.notice({"name": name, "label": "Backups"}, incident, "down", 100, "95%")
+    await monitor.alert_cards.evaluate(100)
+    card = alert_issue(state)
+    assert card["title"] == title
+    assert "storage_status" in card["body"] and "ops_service_restart" not in card["body"]

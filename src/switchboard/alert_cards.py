@@ -188,10 +188,17 @@ class AlertCards:
         if row["created_at"] is not None and now - row["created_at"] < CREATE_INTERVAL:
             return
         probe, status = sanitize_text(row["name"], 100), sanitize_text(row["status"], 20)
-        steps = "First steps: ops_service_status, ops_service_logs."
-        if row["name"].startswith(("storage:", "smart:")):
-            steps += " Run storage_breakdown before deleting anything."
-        steps += " Use ops_service_restart only within its allowlist and cooldown."
+        says = f"is {status}"
+        steps = (
+            "First steps: ops_service_status, ops_service_logs. "
+            "Use ops_service_restart only within its allowlist and cooldown."
+        )
+        if row["name"].startswith("storage:"):
+            says = "is almost full" if status == "down" else "is filling up"
+            steps = "First steps: storage_status, then storage_breakdown before deleting anything."
+        elif row["name"].startswith("smart:"):
+            says = "reports a drive health problem"
+            steps = "First steps: storage_status. Check that the data on it is backed up."
 
         def created(card):
             with self.db:
@@ -205,7 +212,7 @@ class AlertCards:
             {
                 "repo": repo,
                 "column": "Up next",
-                "title": f"Alert: {row['title']} is {status}",
+                "title": f"Alert: {row['title']} {says}",
                 "body": f"Probe: {probe}\nStatus: {status}\nSince (UTC): {utc(row['down_since'])}\n"
                 f"Reason: {sanitize_text(row['reason'], 500)}\n\n{steps}",
             },

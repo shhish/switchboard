@@ -1410,6 +1410,22 @@ async def test_undo_journals_failure_and_respects_new_homekit_ownership(scene_ho
     assert relay.characteristic("c-temp")["value"] == 300
 
 
+async def test_home_list_can_carry_each_accessory_state(scene_home, monkeypatch):
+    core, _, _ = scene_home
+    row = {"id": "a1", "name": "Lamp", "room": "Hall", "category": "lightbulb", "reachable": True}
+    row["state"] = {"on": True, "brightness": 40, "vendorSecret": "x"}
+
+    async def snapshot(service, path, **kwargs):
+        assert path == "/snapshot"
+        return [{"id": "h1", "name": "Home", "accessories": [row], "rooms": [], "scenes": []}]
+
+    monkeypatch.setattr(core.backends, "get", snapshot)
+    plain = await core.call("dot", "home_list", {"category": "lightbulb"})
+    assert "state" not in plain["homes"][0]["accessories"][0]
+    full = await core.call("dot", "home_list", {"category": "lightbulb", "states": True})
+    assert full["homes"][0]["accessories"][0]["state"] == {"on": True, "brightness": 40}
+
+
 async def test_home_list_pages_ties_and_keeps_distinct_home_groups(scene_home, monkeypatch):
     core, relay, _ = scene_home
     monkeypatch.setattr("switchboard.domains.home.HOME_PAGE_SIZE", 2)

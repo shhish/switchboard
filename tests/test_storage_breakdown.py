@@ -1,9 +1,9 @@
 """Allocated-space walks are bounded and never open protected directories."""
 
 import asyncio
+import itertools
 import json
 import os
-import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,7 +18,7 @@ LABEL = "disk-" + "a" * 20
 
 
 def walk(roots, home, **kwargs):
-    return breakdown.scan(roots, 3, 15, kwargs.pop("mounts", []), home, threading.Event(), **kwargs)
+    return breakdown.scan(roots, 3, 15, kwargs.pop("mounts", []), home, **kwargs)
 
 
 def test_scan_protected_paths_links_mounts_sizes_and_errors(tmp_path, monkeypatch):
@@ -98,15 +98,19 @@ def test_budget_partial_and_top_per_depth(tmp_path, monkeypatch):
         (path / "child" / "file").write_bytes(b"x" * 8192)
     monkeypatch.setattr(breakdown, "MAX_ENTRIES", 5)
     result = walk([tmp_path], tmp_path)
-    assert result["partial"] and result["reason"] == "entry budget"
+    assert result["partial"] and result["reason"] == "entry budget in ~"
     assert result["scanned_bytes"] > 0 and result["folders"]
     monkeypatch.setattr(breakdown, "MAX_ENTRIES", 1000)
-    ticks = iter([0, 1, 91])
+    ticks = itertools.count(0, 250)
     result = walk([tmp_path], tmp_path, clock=lambda: next(ticks))
-    assert result["partial"] and result["reason"] == "time budget"
-    result = breakdown.scan([tmp_path], 2, 5, [], tmp_path, threading.Event())
+    assert result["partial"] and result["reason"] == "time budget in ~"
+    result = breakdown.scan([tmp_path], 2, 5, [], tmp_path)
     assert len(result["folders"]) == 10
     assert all(sum(f["depth"] == level for f in result["folders"]) == 5 for level in (1, 2))
+
+
+async def calm():
+    return {"level": "ok"}
 
 
 @pytest.fixture
@@ -135,6 +139,7 @@ async def configured(core, config, tmp_path, monkeypatch):
             "INSERT INTO storage_inventory VALUES ('mac',?,?)", (123, json.dumps(sample))
         )
     monkeypatch.setattr(core.storage_breakdown, "mounts", lambda: [])
+    monkeypatch.setattr(core.storage_breakdown, "pressure", calm)
     return core, root
 
 
@@ -161,6 +166,7 @@ async def test_job_cache_refresh_expiry_and_denial(configured, monkeypatch):
     # Cached results survive a new service object, not just an in-memory object.
     core.storage_breakdown = breakdown.StorageBreakdown(core)
     monkeypatch.setattr(core.storage_breakdown, "mounts", lambda: [])
+    monkeypatch.setattr(core.storage_breakdown, "pressure", calm)
     assert (await core.call("codex", "storage_breakdown", args))["status"] == "ok"
     (root / "new").mkdir()
     refreshed = await finish(
@@ -175,25 +181,49 @@ async def test_job_cache_refresh_expiry_and_denial(configured, monkeypatch):
     assert "storage_breakdown" not in {t["name"] for t in core.tools("remote")}
 
 
-async def test_scan_cancellation_stops_worker(configured, monkeypatch):
+async def test_no_scan_starts_on_a_critically_loaded_mac(configured, monkeypatch):
     core, _ = configured
-    entered = threading.Event()
-    stopped = threading.Event()
 
-    def slow(roots, depth, limit, mounts, home, cancel):
+    async def critical():
+        return {"level": "critical"}
+
+    monkeypatch.setattr(core.storage_breakdown, "pressure", critical)
+    refused = await core.call("codex", "storage_breakdown", {"label": LABEL})
+    assert refused["error"]["code"] == "host_busy" and core.storage_breakdown.running is None
+
+
+async def test_cancelling_ends_the_worker_process(configured, monkeypatch):
+    core, _ = configured
+    entered, ended = asyncio.Event(), []
+
+    async def slow(name, args, *, timeout_s):
+        assert name == "storage-breakdown" and timeout_s > breakdown.MAX_SECONDS
         entered.set()
-        assert cancel.wait(5)
-        stopped.set()
-        return {}
+        try:
+            await asyncio.Event().wait()
+        finally:
+            ended.append(args["label"])  # _monitor_probe.run kills its process here.
 
-    monkeypatch.setattr(breakdown, "scan", slow)
+    monkeypatch.setattr(breakdown._monitor_probe, "run", slow)
     handle = await core.call("codex", "storage_breakdown", {"label": LABEL})
-    assert await asyncio.to_thread(entered.wait, 5)
+    await asyncio.wait_for(entered.wait(), 5)
     task = core.jobs.tasks[handle["job_id"]]
     core.jobs.cancel(handle["job_id"], "codex")
     await asyncio.gather(task, return_exceptions=True)
-    assert stopped.is_set() and core.storage_breakdown.running is None
+    assert ended == [LABEL] and core.storage_breakdown.running is None
     assert core.jobs.get(handle["job_id"], "codex")["status"] == "cancelled"
+
+
+def test_a_slow_root_leaves_time_for_the_others_and_order_is_kept(tmp_path, monkeypatch):
+    big, small = tmp_path / "big", tmp_path / "small"
+    for i in range(400):
+        (big / str(i)).mkdir(parents=True)
+    (small / "found").mkdir(parents=True)
+    (small / "found" / "file").write_bytes(b"x" * 8192)
+    monkeypatch.setattr(breakdown, "MAX_SECONDS", 100)
+    result = walk([big, small], tmp_path, clock=itertools.count().__next__)
+    assert result["reason"] == "time budget in ~/big"
+    assert "~/small/found" in {row["path"] for row in result["folders"]}
 
 
 @pytest.mark.parametrize(

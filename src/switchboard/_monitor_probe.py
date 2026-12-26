@@ -52,6 +52,8 @@ async def run(name, args, *, timeout_s):
         target = args[0]["url"]
     elif name == "pressure-reading":
         target = args[0]
+    elif name == "storage-breakdown":
+        target = args["label"]
     key = (name, target)
     if children.blocked(key):
         return None
@@ -123,6 +125,10 @@ async def work(name, args):
         from switchboard.mounts import mounted_volumes
 
         return mounted_volumes()
+    if name == "storage-breakdown":
+        from switchboard.storage_breakdown import in_worker
+
+        return in_worker(args)
     if name == "snapshot-disks":
         from switchboard.services import disks
 

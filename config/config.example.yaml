@@ -362,14 +362,15 @@ backends:
 storage:
   enabled: false
   # storage_breakdown scans allocated space as a cancellable job (ops:diagnose).
-  # Internal Data defaults: ~, /private/var/folders, /private/tmp, /Library/Caches,
-  # /opt. Other local volumes default to their mount point. Protected home folders,
+  # Internal Data defaults: /private/var/folders, /private/tmp, /Library/Caches,
+  # /opt, then ~. Other local volumes default to their mount point. Protected home folders,
   # symlinks and nested mounts are always skipped, even with custom roots.
   # Override roots per storage_status container/volume label in private config:
   # breakdown:
   #   roots:
   #     disk-0123456789abcdef0123: [/Volumes/ExampleData]
-  # Results cache for 1 h; refresh forces a scan, limited to 90 s / 3 million entries.
+  # Results cache for 1 h; refresh forces a scan, limited to 10 minutes / 20 million entries,
+  # shared between the roots, in a separate low-priority process.
   warn_percent: 90
   critical_percent: 95
   warn_days_to_full: 14
