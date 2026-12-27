@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 import yaml
 
 from .alert_config import alert_settings, monitor_settings
-from .auth import CLIENTS, local_url, loopback_host
+from .auth import local_url, loopback_host, valid_client
 from .capacity import settings as capacity_settings
 from .hostcmd import remote_token, runtime_id
 from .netrules import REMOTE_NETWORKS, RFC1918_NETWORKS
@@ -365,6 +365,7 @@ class Config:
     upstreams: dict = field(
         default_factory=lambda: {"orb": {"url": "http://127.0.0.1:8445/mcp", "client_tokens": {}}}
     )
+    mcp_servers: dict = field(default_factory=dict)
     probes: list = field(default_factory=list)
     services: dict = field(default_factory=dict)
     remote_hosts: dict = field(default_factory=dict)
@@ -384,10 +385,12 @@ class Config:
     def __post_init__(self):
         from .brew import settings as brew_settings
         from .elevate import settings as elevate_settings
+        from .mcp_config import settings as mcp_settings
         from .memory import settings as memory_settings
         from .public_config import settings as public_settings
         from .tunnel import settings as tunnel_settings
 
+        self.mcp_servers = mcp_settings(self.mcp_servers)
         self.public = public_settings(self.public)
         if self.public["enabled"] and self.public["port"] == self.port:
             raise ValueError("public.port must differ from the local port")
@@ -424,6 +427,7 @@ class Config:
             "approval_ttl_s",
             "backends",
             "upstreams",
+            "mcp_servers",
             "probes",
             "services",
             "remote_hosts",
@@ -455,10 +459,12 @@ class Config:
                 setattr(result, key, data[key])
         from .brew import settings as brew_settings
         from .elevate import settings as elevate_settings
+        from .mcp_config import settings as mcp_settings
         from .memory import settings as memory_settings
         from .public_config import settings as public_settings
         from .tunnel import settings as tunnel_settings
 
+        result.mcp_servers = mcp_settings(data.get("mcp_servers", {}))
         result.public = public_settings(data.get("public", {}))
         if result.public["enabled"] and result.public["port"] == result.port:
             raise ValueError("public.port must differ from the local port")
@@ -587,7 +593,7 @@ class Config:
         tokens = settings["client_tokens"]
         if (
             not isinstance(tokens, dict)
-            or set(tokens) - set(CLIENTS)
+            or not all(map(valid_client, tokens))
             or any(not isinstance(v, str) or not v.strip() for v in tokens.values())
         ):
             raise ValueError("Invalid Orb client token FILE paths")

@@ -68,11 +68,20 @@ DOMAIN_MAP = {
 }
 
 
-def server_instructions(names):
+def split_images(value):
+    """Move images out of a result and into MCP content, where a client can show them."""
+    if not str(value.get("source", "")).startswith("mcp:") or not value.get("images"):
+        return value, []
+    rest = {key: item for key, item in value.items() if key != "images"}
+    return rest, [{"type": "image", **image} for image in value["images"]]
+
+
+def server_instructions(names, added=None):
+    """`added` maps the prefixes of servers the owner added to a short description."""
     names = tuple(names)
     domains = [
         f"{prefix}*: {description}."
-        for prefix, description in DOMAIN_MAP.items()
+        for prefix, description in {**DOMAIN_MAP, **(added or {})}.items()
         if any(name.startswith(prefix) for name in names)
     ]
     instructions = INSTRUCTIONS
@@ -387,16 +396,18 @@ class Protocol:
                 asked = arguments.get("timeout_s", MCP_WAIT_SLICE_S)
                 if type(asked) is int and asked >= MCP_WAIT_SLICE_S:
                     arguments = {**arguments, "timeout_s": MCP_WAIT_SLICE_S}
-            value = await self.core.call(client, name, arguments, ctx)
+            value, images = split_images(await self.core.call(client, name, arguments, ctx))
+            added = str(value.get("source", "")).startswith("mcp:")
             return {
-                "content": [{"type": "text", "text": json.dumps(value, allow_nan=False)}],
+                "content": [{"type": "text", "text": json.dumps(value, allow_nan=False)}, *images],
                 "structuredContent": value,
-                "isError": value.get("status") == "error",
+                "isError": value.get("status") == "error"
+                or (added and value.get("status") == "failed"),
             }
         raise ProtocolError(-32601, "Method not found")
 
     def instructions(self, client, names):
-        text = server_instructions(names)
+        text = server_instructions(names, self.core.servers.about())
         try:
             cap = self.core.registry.capabilities["ops_alerts_status"]
             if self.core.policy.allowed(client, cap):

@@ -13,6 +13,21 @@ elevate:
 # Repositories one level deep and their registered worktrees must stay under roots.
 git:
   roots: []
+# Any MCP server you already use. Nothing it offers reaches an agent until you share
+# the tool (`sb mcp list`, `sb mcp share`) and grant its scope in policy.yaml.
+# Names are 2-20 lowercase letters and become the tool prefix: docs_*, tickets_*.
+# command servers run as you, so add only software you trust. Credentials go in 0600
+# files. See "Add your own" in docs/SETUP.md.
+# mcp_servers:
+#   docs:
+#     url: https://learn.microsoft.com/api/mcp   # https, or http on a loopback IP
+#     about: Microsoft's documentation
+#   tickets:
+#     command: [/absolute/path/to/tickets-mcp, --stdio]
+#     env_files: {TICKETS_API_KEY: ~/.config/switchboard/tickets.key}
+#     about: the support queue
+#     timeout_s: 30                              # 1 to 50
+#   # url servers that need a bearer token take token_file: <path>
 # Non-finance service probes: max 60, unique names, literal loopback or RFC1918 IPs.
 # GET only; no credentials, custom headers, redirects or environment proxies.
 # 3-second timeout per probe, concurrent runs cached for 15 seconds.

@@ -6,7 +6,7 @@ from typing import Any
 
 from .memory_subjects import NOTE_SCHEMA, UNDECLARED, MemorySubject, validate_declaration
 from .names import canonical_name
-from .schema import check_schema, obj, string
+from .schema import check_schema, obj, string, validate
 
 # Domain results are compact JSON objects; domain-specific schemas refine this envelope.
 OUTPUT = {"type": "object"}
@@ -86,6 +86,10 @@ class Capability:
         if self.tier == "approval":
             schema["properties"]["approval_id"] = string(128)
         return schema
+
+    def check_arguments(self, arguments, *, wire=True):
+        """Refuse arguments the schema does not allow; `wire` includes approval_id."""
+        validate(arguments, self.wire_schema if wire else self.input_schema)
 
     def advertised_output_schema(self):
         """What clients validate against. Approval-tier tools first answer with

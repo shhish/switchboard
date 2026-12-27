@@ -27,6 +27,7 @@ from .schema import drop_undeclared, validate
 from .services import Services
 from .storage import Storage
 from .upstreams.orb import EVENT_METHODS, EVENT_NAMES, READ_TOOLS, TOOLS, WRITE_TOOLS, OrbUpstream
+from .upstreams.servers import Servers
 from .watches import Watches
 
 log = logging.getLogger(__name__)
@@ -44,14 +45,7 @@ class Core:
         host_pressure.GOVERNOR_FILE = config.capacity.get("governor_file")
         self.registry = registry or build_registry()
         self.skills = SkillCatalog()
-        # Changes whenever a deploy changes any tool's name, schema or description, so
-        # the stdio bridge can tell clients to re-fetch (notifications/tools/list_changed).
-        self.catalog_version = hashlib.sha256(
-            json.dumps(
-                [cap.tool() for _, cap in sorted(self.registry.capabilities.items())],
-                sort_keys=True,
-            ).encode()
-        ).hexdigest()[:16]
+        self.catalog_version = self.catalog_hash()
         self.policy = Policy(config.config_dir / "policy.yaml")
         self.storage = Storage(config.state_dir)
         self.changes = Changes(self)
@@ -93,6 +87,12 @@ class Core:
 
         self.monitor.on_event(lambda event, name: record_incident(self.memory, event, name))
         self.orb = OrbUpstream(config, self.policy)
+        self.servers = Servers(
+            config,
+            self.registry,
+            on_change=self.catalog_changed,
+            on_withdrawn=self.tool_withdrawn,
+        )
         self.media_request_lock = asyncio.Lock()
         self.watch_state_lock = asyncio.Lock()
         self.notifier = notifier
@@ -104,11 +104,32 @@ class Core:
         if notifier is None and config.backends["orb"].get("enabled", False):
             self.notifier = OrbApprovalNotifier(self.backends)
 
+    def catalog_hash(self):
+        """Changes whenever any tool's name, schema or description does, so the stdio
+        bridge can tell clients to re-fetch (notifications/tools/list_changed)."""
+        tools = [cap.tool() for _, cap in sorted(self.registry.capabilities.items())]
+        return hashlib.sha256(json.dumps(tools, sort_keys=True).encode()).hexdigest()[:16]
+
+    def catalog_changed(self):
+        self.catalog_version = self.audit.catalog_hash = self.catalog_hash()
+
+    def tool_withdrawn(self, name, tier):
+        """An added server changed a shared tool's definition, so agents lost it."""
+        self.audit.append(
+            client="system",
+            capability=name,
+            tier=tier,
+            decision="denied",
+            outcome="withdrawn",
+            error_code="upstream_changed",
+        )
+
     async def start(self):
         await self.backends.start()
         await self.root_actions.recover()
         await self.probes.start()
         await self.orb.start()
+        await self.servers.start()
         await self.alerts.start()
         await self.monitor.start()
         try:
@@ -184,11 +205,13 @@ class Core:
         await self.jobs.close()
         await self.probes.close()
         await self.backends.close()
+        await self.servers.close()
         await self.orb.close()
         self.storage.close()
 
     def tools(self, client):
         self.policy.client(client)
+        self.servers.sync()
         return [
             self.registry.capabilities[name].tool()
             for name in sorted(self.registry.capabilities)
@@ -313,6 +336,7 @@ class Core:
         ctx = ctx or Execution.new("owner" if client == "owner" else "agent")
         started = time.monotonic()
         name = canonical_name(name)
+        self.servers.sync()
         cap = self.registry.capabilities.get(name) if isinstance(name, str) else None
         decision = "denied"
         approval_id = None
@@ -322,7 +346,7 @@ class Core:
             if cap is None:
                 raise CapabilityError("unknown_capability", "Unknown capability")
             self.policy.require(client, cap)
-            validate(arguments, cap.wire_schema)
+            cap.check_arguments(arguments)
             args = dict(arguments)
             if cap.preflight:
                 # Availability and resource checks precede approval notifications and execution.
@@ -357,7 +381,8 @@ class Core:
             result = result_envelope(
                 result,
                 source=self.result_source(cap, result),
-                arguments=args,
+                # An added server's own `limit` argument means whatever that server says.
+                arguments=None if cap.service.startswith("mcp:") else args,
                 verbatim_fields=cap.result_verbatim_fields,
             )
             # Validate the declared output, including future handlers, without leaking values.
@@ -422,6 +447,8 @@ class Core:
 
     @staticmethod
     def result_source(cap, result):
+        if cap.service.startswith("mcp:"):
+            return cap.service
         return {
             "home": "homerelay",
             "overseerr": "seerr",

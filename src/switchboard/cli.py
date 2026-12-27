@@ -9,19 +9,25 @@ from urllib.parse import quote
 
 import aiohttp
 
-from .auth import CLIENTS, Tokens, create_token, read_token
+from .auth import Tokens, create_token, read_token, valid_client
 from .client_timeout import DEFAULT_TIMEOUT_S, request_timeout_s
 from .config import Config
 from .domains import build_registry
 from .domains.feedback import KINDS, ORDERS, STATUS
 from .errors import CapabilityError
 from .policy import Policy
-from .server import load_json
+from .wire import load_json
+
+
+def client_arg(name):
+    if not valid_client(name):
+        raise argparse.ArgumentTypeError("use 2 to 32 lowercase letters, digits and hyphens")
+    return name
 
 
 def parser():
     root = argparse.ArgumentParser(prog="sb")
-    root.add_argument("--client", choices=CLIENTS, default="owner", help="CLI token identity")
+    root.add_argument("--client", type=client_arg, default="owner", help="CLI token identity")
     sub = root.add_subparsers(dest="command", required=True)
     sub.add_parser("serve")
     signins = sub.add_parser("signins").add_subparsers(dest="action", required=True)
@@ -30,9 +36,7 @@ def parser():
         signin = signins.add_parser(action)
         signin.add_argument("reference")
         if action == "approve":
-            signin.add_argument(
-                "--as", dest="identity", choices=[c for c in CLIENTS if c != "owner"]
-            )
+            signin.add_argument("--as", dest="identity", type=client_arg)
 
     sub.add_parser("list")
     call = sub.add_parser("call")
@@ -49,7 +53,7 @@ def parser():
     token = sub.add_parser("token").add_subparsers(dest="action", required=True)
     token.add_parser("list")
     for action in ("create", "revoke"):
-        token.add_parser(action).add_argument("name", choices=CLIENTS)
+        token.add_parser(action).add_argument("name", type=client_arg)
     for action in ("approve", "deny"):
         sub.add_parser(action).add_argument("approval_id")
     sub.add_parser("approvals")
@@ -98,7 +102,7 @@ def parser():
     memory = sub.add_parser("memory").add_subparsers(dest="action", required=True)
     brief = memory.add_parser("brief")
     brief.add_argument("--domain")
-    brief.add_argument("--client", choices=CLIENTS, default=argparse.SUPPRESS)
+    brief.add_argument("--client", type=client_arg, default=argparse.SUPPRESS)
     brief.add_argument("--json", action="store_true", dest="json_output")
     review = memory.add_parser("review")
     choice = review.add_mutually_exclusive_group()
@@ -114,8 +118,30 @@ def parser():
     retract = memory.add_parser("retract-source")
     retract.add_argument("source_label")
     retract.add_argument("--reason", required=True)
+    mcp = sub.add_parser(
+        "mcp", help="tools from MCP servers you added in config.yaml"
+    ).add_subparsers(dest="action", required=True)
+    mcp.add_parser("list", help="every tool and whether it is shared").add_argument(
+        "server", nargs="?"
+    )
+    show = mcp.add_parser("show", help="one tool's full definition")
+    show.add_argument("server")
+    show.add_argument("tool")
+    for action, about in (("share", "let agents use tools"), ("unshare", "stop sharing tools")):
+        change = mcp.add_parser(action, help=about)
+        change.add_argument("server")
+        change.add_argument("tools", nargs="*", metavar="tool")
+        change.add_argument("--all", action="store_true", help="every tool the server has")
+        if action == "share":
+            change.add_argument(
+                "--as",
+                dest="tier",
+                choices=("read", "write", "approval"),
+                default="approval",
+                help="approval (default) asks you before every call",
+            )
     stdio = sub.add_parser("mcp-stdio")
-    stdio.add_argument("--client", dest="stdio_client", choices=CLIENTS, required=True)
+    stdio.add_argument("--client", dest="stdio_client", type=client_arg, required=True)
     return root
 
 
@@ -166,6 +192,10 @@ async def execute(args, config):
         from .memory_cli import execute as memory_execute
 
         return await memory_execute(args, config)
+    if args.command == "mcp":
+        from .mcp_cli import execute as mcp_execute
+
+        return await mcp_execute(args, config)
     if args.command in ("eventkit", "things", "net", "notes", "apple-notes", "music"):
         from .apple_notes import AppleNotes
         from .eventkit import EventKit
@@ -315,14 +345,9 @@ def main():
             serve(Core(config))
             return 0
         if args.command == "mcp-stdio":
-            from .stdio import run_stdio
+            from .entry import bridge
 
-            return asyncio.run(
-                run_stdio(
-                    f"http://127.0.0.1:{config.port}/mcp",
-                    config.token_dir / f"{args.stdio_client}.token",
-                )
-            )
+            return bridge(config, args.stdio_client)
         if args.command == "wait":
             from .wait import wait
 

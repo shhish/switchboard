@@ -12,9 +12,10 @@ from aiohttp import web
 
 from .errors import CapabilityError
 from .execution import PUBLIC_GRANT
-from .http_mcp import MAX_REQUEST, mcp_response
+from .http_mcp import mcp_response
 from .oauth import SCOPES, OAuthError
-from .server import CLIENT_KEY, load_json
+from .server import CLIENT_KEY
+from .wire import MAX_REQUEST, load_json
 
 
 class Limits:

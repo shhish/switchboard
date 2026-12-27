@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -13,6 +14,7 @@ import yaml
 from switchboard import _monitor_probe, host_pressure, hostcmd, services
 from switchboard import config as config_module
 from switchboard.config import Config, allowed_log_path, validate_probes, validate_services
+from switchboard.footprint import footprint_mb
 from switchboard.storage import Storage
 
 from .conftest import change_policy
@@ -64,6 +66,7 @@ async def svc(core, monkeypatch):
         return replies.get(tuple(argv), (0, "", ""))
 
     core.services.runner = runner
+    core.services.footprint = lambda pid: None  # Fake PIDs must not read real processes.
     core.services.poll_timeout = 0
     return core, calls, replies
 
@@ -201,6 +204,28 @@ async def test_status_all_runtimes_probe_and_metrics(svc):
         "outcome"
     ] == "not_found"
     assert core.audit.tail()[-1]["capability"] == "ops_service_status"
+
+
+async def test_memory_counts_what_macos_compressed(svc):
+    core, _, replies = svc
+    core.config.services = {"plex": {"runtime": {"app": "com.plexapp.plexmediaserver"}}}
+    replies[(hostcmd.LAUNCHCTL, "list")] = (0, "7 0 application.com.plexapp.plexmediaserver.1", "")
+    replies[(hostcmd.PS, "-Axo", "pid,pcpu,rss,comm")] = (
+        0,
+        "7 0.5 123904 /Applications/Plex\n8 0.1 1048576 /usr/bin/root-owned\n9 0.1 2048 /bin/small",
+        "",
+    )
+    core.services.footprint = {7: 7260.0, 9: 3.0}.get
+    row = (await core.call("codex", "ops_service_status", {"service": "plex"}))["services"][0]
+    assert (row["rss_mb"], row["memory_mb"]) == (121, 7260)
+    top = (await core.call("codex", "ops_host_snapshot", {}))["top_memory"]
+    assert [p["pid"] for p in top] == [7, 8, 9] and "memory_mb" not in top[1]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS only")
+def test_footprint_reads_this_process_but_not_another_users():
+    assert footprint_mb(os.getpid()) > 5
+    assert footprint_mb(1) is None
 
 
 async def test_docker_status_does_not_wait_for_mac_process_scan(svc):

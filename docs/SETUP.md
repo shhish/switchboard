@@ -24,7 +24,8 @@ Weather is disabled without a location; enabling it requires `name`, a five-digi
 snapshots and compression are disabled without explicit deployment paths.
 Secret config values are file paths, never inline credentials.
 
-Provision only the client identities you intend to use:
+Provision only the client identities you intend to use. Any name in `policy.yaml` works,
+as long as it is lowercase letters, digits and hyphens:
 
 ```sh
 .venv/bin/sb token create owner
@@ -47,6 +48,14 @@ In another terminal:
 
 CLI calls default to the owner credential. Agents must select their own identity
 with `--client`; the flag selects a token, not a claimed server-side identity.
+Claude Code connects straight to the server, so a session needs no bridge process
+(about 35 MB each). The token stays in its 0600 file, and `timeout` lets the calls that
+wait up to an hour finish:
+
+```sh
+claude mcp add-json -s user switchboard '{"type":"http","url":"http://127.0.0.1:18800/mcp","timeout":3700000,"headersHelper":"printf '"'"'{\"Authorization\":\"Bearer %s\"}'"'"' \"$(cat \"$HOME/.config/switchboard/tokens/claude.token\")\""}'
+```
+
 The stdio adapter requires an explicit client:
 
 ```sh
@@ -70,6 +79,59 @@ each so base64 results fit the 500,000-character tool limit. Copies live private
 under `ask-media/<ask_id>/` in the state directory (0700 directories, 0600 files).
 Answered and withdrawn asks keep pictures for history; periodic maintenance
 prunes them once closed for more than 30 days.
+
+## Add your own
+
+An MCP server you already use can sit behind Switchboard. Its tools then get the same names,
+permissions, approvals and log as the built-in ones. Three things have to agree
+before an agent can use one, and all three belong to you:
+
+1. **Connect it** in `config.yaml`, then restart Switchboard:
+
+   ```yaml
+   mcp_servers:
+     docs:
+       url: https://learn.microsoft.com/api/mcp
+       about: Microsoft's documentation
+     tickets:
+       command: [/absolute/path/to/tickets-mcp, --stdio]
+       env_files: {TICKETS_API_KEY: ~/.config/switchboard/tickets.key}
+       about: the support queue
+   ```
+
+2. **Share the tools you want.** Nothing is shared until you say so.
+
+   ```sh
+   sb mcp list                                    # every server and its tools
+   sb mcp show tickets close_ticket               # the full definition of one
+   sb mcp share docs --all --as read
+   sb mcp share tickets search_tickets --as read
+   sb mcp share tickets close_ticket              # asks you every time
+   ```
+
+   `--as` is `read`, `write` or `approval`. It defaults to `approval`, where every call
+   waits for your yes. `server_says` in the list is the server's own claim about a tool,
+   so check it before you share something as `read`.
+
+3. **Grant the scope** in `policy.yaml`: `docs:read` for tools shared as read, `docs:write`
+   for the other two.
+
+The tool `search_tickets` on the server `tickets` is now `tickets_search_tickets` for the
+agents you granted. Sharing and policy changes apply on the next call, without a restart.
+
+- **Names** are 2 to 20 lowercase letters and can't match a built-in prefix.
+- **`command` servers** are started by Switchboard and restarted if they stop. They get a
+  minimal environment plus `env` and `env_files`, never Switchboard's own. The path must
+  be absolute.
+- **`url` servers** must use HTTPS, or HTTP on a loopback IP. `token_file` holds a bearer
+  token. Servers that need a browser sign-in (OAuth), or only speak the older HTTP+SSE
+  transport, aren't supported.
+- **Credentials** stay in owner-only 0600 files. A key pasted into `config.yaml` is refused.
+- **If a shared tool changes**, even just its description, it is switched off until you
+  look at it and share it again. `sb doctor` and `sb mcp list` show which ones.
+- **To stop**, run `sb mcp unshare tickets --all`, or set `enabled: false`.
+
+[Security](SECURITY.md#added-mcp-servers) covers what this does and doesn't protect.
 
 ## Deployment on macOS
 

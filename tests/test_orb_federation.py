@@ -526,7 +526,7 @@ async def test_stdio_federated_tools_events_end_to_end(server, config, upstream)
         {"orb": {"url": []}},
         {"orb": {"url": "http://0.0.0.0:8445/mcp"}},
         {"orb": {"url": "http://127.0.0.1:8445/other"}},
-        {"orb": {"client_tokens": {"unknown": "/fake"}}},
+        {"orb": {"client_tokens": {"Not a name": "/fake"}}},
         {"orb": {"client_tokens": {"dot": 1}}},
         {"orb": {"client_tokens": None}},
     ],

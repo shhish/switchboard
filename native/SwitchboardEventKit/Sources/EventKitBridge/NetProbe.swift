@@ -27,8 +27,10 @@ public enum NetProbe {
     return url
   }
 
-  public static func execute(_ request: Request) async throws -> [String: JSONValue] {
-    let url = try validate(request.text("url") ?? "")
+  // One session for the life of the helper. macOS keeps the task, connection and
+  // configuration of a session that is invalidated with a request behind it, so a
+  // session per probe leaked about 25 KB each, 250-500 MB a day.
+  private static let session: URLSession = {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.httpShouldSetCookies = false
     configuration.httpCookieStorage = nil
@@ -39,14 +41,32 @@ public enum NetProbe {
     configuration.timeoutIntervalForRequest = 3
     configuration.timeoutIntervalForResource = 3
     configuration.waitsForConnectivity = false
-    let session = URLSession(configuration: configuration, delegate: ProbeDelegate(), delegateQueue: nil)
-    defer { session.invalidateAndCancel() }
+    return URLSession(configuration: configuration)
+  }()
+
+  /// Stops at the response headers and returns once the task has fully finished.
+  /// No response body is accumulated, decoded or returned.
+  static func headers(for request: URLRequest) async throws -> URLResponse {
+    let task = session.dataTask(with: request)
+    let delegate = ProbeDelegate()
+    task.delegate = delegate
+    return try await withTaskCancellationHandler {
+      try await withCheckedThrowingContinuation { continuation in
+        delegate.start(continuation)
+        task.resume()
+      }
+    } onCancel: {
+      task.cancel()
+    }
+  }
+
+  public static func execute(_ request: Request) async throws -> [String: JSONValue] {
+    let url = try validate(request.text("url") ?? "")
     let started = ContinuousClock.now
     do {
       var get = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
       get.httpMethod = "GET"
-      // Stop at response headers. No response body is accumulated, decoded or returned.
-      let (_, response) = try await session.bytes(for: get)
+      let response = try await headers(for: get)
       guard let http = response as? HTTPURLResponse else { return ["error": .string("other")] }
       let elapsed = started.duration(to: .now).components
       let ms = Double(elapsed.seconds) * 1000 + Double(elapsed.attoseconds) / 1e15
@@ -122,7 +142,38 @@ public enum NetProbe {
 
 }
 
-private final class ProbeDelegate: NSObject, URLSessionTaskDelegate {
+private final class ProbeDelegate: NSObject, URLSessionDataDelegate {
+  private struct State {
+    var continuation: CheckedContinuation<URLResponse, any Error>?
+    var response: URLResponse?
+  }
+  private let state = Mutex(State())
+
+  func start(_ continuation: CheckedContinuation<URLResponse, any Error>) {
+    state.withLock { $0.continuation = continuation }
+  }
+
+  func urlSession(
+    _ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
+    completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+  ) {
+    state.withLock { $0.response = response }
+    completionHandler(.cancel)
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+    let finished = state.withLock { value in
+      let current = value
+      value = State()
+      return current
+    }
+    if let response = finished.response ?? task.response {
+      finished.continuation?.resume(returning: response)
+    } else {
+      finished.continuation?.resume(throwing: error ?? URLError(.unknown))
+    }
+  }
+
   func urlSession(
     _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
     newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void

@@ -383,7 +383,7 @@ def test_volume_roots_normalize_trailing_slash_and_copy_defaults():
         {"privacy_reset": {"enabled": 1}},
         {"privacy_reset": {"enabled": True}},
         {"privacy_reset": {"client": "owner"}},
-        {"privacy_reset": {"client": "invented"}},
+        {"privacy_reset": {"client": "Not a name"}},
         {"privacy_reset": {"card": "invalid"}},
         {"privacy_reset": {"shell": "bad"}},
     ],

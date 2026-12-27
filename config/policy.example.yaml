@@ -3,6 +3,9 @@
 # Policy is reloaded for every tool call and tools/list; invalid policy fails closed.
 # storage_status/storage_history share ops:read (including cortex); no extra
 # drive-control scope exists. SMART enablement is an owner-run script only.
+# Any agent name works (lowercase letters, digits and hyphens): list it here and run
+# `sb token create <name>`. Tools from an mcp_servers entry called docs need docs:read,
+# or docs:write when shared as write or approval.
 clients:
   remote:
     # Hosted OAuth apps start read-only; each sign-in needs owner approval.

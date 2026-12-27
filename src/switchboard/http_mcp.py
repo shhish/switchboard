@@ -3,14 +3,10 @@
 from aiohttp import web
 
 from .protocol import Protocol, error_response, http_metadata_error
-
-MAX_REQUEST = 64 * 1024
-CATALOG_HEADER = "X-Switchboard-Catalog"
+from .wire import CATALOG_HEADER, load_json
 
 
 async def parse(request):
-    from .server import load_json
-
     if request.content_type != "application/json":
         raise web.HTTPUnsupportedMediaType(text="Expected application/json")
     try:

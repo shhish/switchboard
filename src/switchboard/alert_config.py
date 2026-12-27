@@ -82,9 +82,9 @@ def monitor_settings(value):
         or type(reset.get("enabled", False)) is not bool
     ):
         raise ValueError("Invalid privacy reset settings")
-    from .auth import CLIENTS
+    from .auth import valid_client
 
-    if "client" in reset and (reset["client"] not in CLIENTS or reset["client"] == "owner"):
+    if "client" in reset and (not valid_client(reset["client"]) or reset["client"] == "owner"):
         raise ValueError("Privacy reset requires an existing non-owner client")
     if "card" in reset and (
         not isinstance(reset["card"], str)
@@ -113,7 +113,7 @@ def monitor_settings(value):
         or type(auto.get("enabled", False)) is not bool
     ):
         raise ValueError("Invalid auto restart settings")
-    if "client" in auto and (auto["client"] not in CLIENTS or auto["client"] == "owner"):
+    if "client" in auto and (not valid_client(auto["client"]) or auto["client"] == "owner"):
         raise ValueError("Auto restart requires an existing non-owner client")
     if auto.get("enabled") and "client" not in auto:
         raise ValueError("Enabled auto restart requires a client")

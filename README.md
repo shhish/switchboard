@@ -2,7 +2,7 @@
 
 # Switchboard
 
-**The tools my AI agents share.**
+**One place to connect my AI agents to things, and decide what each one may do.**
 
 [![MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
@@ -10,17 +10,108 @@
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
 ![253 tools](https://img.shields.io/badge/tools-253-success?style=flat-square)
 
-[What it does](#what-it-can-do) · [See it](#what-using-it-looks-like) · [Permissions](#permissions) · [Quick start](#quick-start) · [All 253 tools](docs/CAPABILITIES.md)
+[Permissions](#permissions) · [Add your own](#add-your-own) · [What I've connected](#what-ive-connected) · [All 253 tools](docs/CAPABILITIES.md)
 
 </div>
 
-I use Claude, Codex, ChatGPT and a couple of others, and I want all of them to be able to do things for me. Check my calendar. Add a movie to Plex. Turn off a light.
+I use Claude, Codex, ChatGPT and a couple of others, and I want all of them to be able to do things for me. The usual way is to connect each app to each AI, and do it all again when the next one comes out.
 
-The usual way is to connect each app to each AI. For five of them that means doing the same setup five times, and again when the next one comes out. So I made one thing in the middle. Every AI connects to it, and it connects to everything I use.
+Switchboard sits between the agents and the things you want them to use. Connect something once, decide what each agent may do with it, and see what they did.
 
-They all get the same 253 tools and the same rules, and it keeps a list of what each one did. For something like unlocking a door, it has to ask me first.
+What you connect is up to you. Mine runs my house, media server, to-dos and code, because that's what I have. Yours could be a work database or a ticket queue.
 
-## What using it looks like
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, ChatGPT, any other MCP client and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 253 typed tools, keeps an audit log and shared names, and reaches any MCP server you add plus Plex, Apple Home, Things 3, Gitea, and the Mac mini and Raspberry Pi." width="100%">
+  </picture>
+</p>
+
+## Permissions
+
+- **One token per agent.** Name them what you like. A read-only reviewer can't change anything. My phone assistant can dim the lights but can't unlock the door by itself.
+- **Three levels.** A tool is `read`, `write` or `approval`. Approval means it stops and asks me first.
+- **Approvals are exact.** A yes covers one agent, one tool and one set of arguments, once, then expires.
+- **The policy is a file you own.** Anything it doesn't mention is refused.
+- **Every call is logged**, with which agent made it and what led to it.
+- **Credentials stay in owner-only files.** The agents never see them.
+- **The built-in tools have no `exec`.** No shell, no raw HTTP passthrough, no Docker socket, no reboot, and nothing to do with money. A server you add can do whatever its tools do, so share only the ones you want.
+
+More in the [security model](docs/SECURITY.md).
+
+## Add your own
+
+You can add an [MCP](https://modelcontextprotocol.io) server that runs on your machine or at an HTTPS address. The ones that need a browser sign-in don't work yet. This sets up Switchboard with one of them, Microsoft's public docs server, which needs no account.
+
+```sh
+git clone https://github.com/shhish/switchboard && cd switchboard
+python3 -m venv .venv && .venv/bin/pip install -e .
+mkdir -m 700 -p ~/.config/switchboard
+```
+
+Say what to connect, in `~/.config/switchboard/config.yaml`:
+
+```yaml
+mcp_servers:
+  docs:
+    url: https://learn.microsoft.com/api/mcp
+    about: Microsoft's documentation
+```
+
+Say who may use it, in `~/.config/switchboard/policy.yaml`:
+
+```yaml
+clients:
+  owner:
+    scopes: [ops:read]
+  claude:
+    scopes: [docs:read]
+```
+
+Then look at what the server offers, share it, and try it as that agent:
+
+```sh
+chmod 600 ~/.config/switchboard/*.yaml
+.venv/bin/sb token create owner
+.venv/bin/sb token create claude
+.venv/bin/sb mcp list docs
+.venv/bin/sb mcp share docs --all --as read
+.venv/bin/sb serve &
+.venv/bin/sb --client claude call docs_microsoft_docs_search --json '{"query": "hello world"}'
+```
+
+- **Nothing is shared until you share it.** Leave out `--as` and every call to that tool waits for your yes (`sb approve <id>`).
+- **If a tool changes after you shared it**, even just its description, it is switched off until you've looked again.
+- **A local server** takes `command: [/path/to/server]` instead of `url`, and its keys go in files, never in the config.
+
+To connect an agent, add `sb mcp-stdio --client <agent>` to it as an MCP server. [Setup](docs/SETUP.md) has the rest: credentials, running it in the background, the built-in tools, monitoring and rollback.
+
+## What I've connected
+
+These are the ones I built for my own setup, and they come with it. My agents all get the same 253 tools. Turn on the ones you use, or none of them. There's more about each one [further down](#more-about-each-one).
+
+| Area | What it does |
+| --- | --- |
+| **Servers**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts, logs, restarts and Homebrew updates for a Mac and a Raspberry Pi. |
+| **Disks**<br/><sub>`storage_*` · 3 tools</sub> | Free space, what fills a disk, days until full, and SMART warnings. |
+| **Movies and TV**<br/><sub>`media_*` · 18 tools</sub> | Plex, Seerr and Tautulli: find, request, continue, and see what is playing where. |
+| **Home**<br/><sub>`home_*` `routines_*` · 56 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
+| **Vacuum**<br/><sub>`vacuum_*` · 6 tools</sub> | A Roborock by room name: start, pause, dock, map, history and worn parts. |
+| **PlayStation**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; launch or close a game. |
+| **Music**<br/><sub>`music_*` · 16 tools</sub> | Apple Music library reports, playlists, smart playlists, artwork and playback. |
+| **To-dos and calendar**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete. |
+| **Notes, recipes and books**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Apple Notes, an Obsidian vault, recipes and books, and your own names for things. |
+| **Network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home: what it blocked and for whom, allow or block a domain, pause it. |
+| **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
+| **Code**<br/><sub>`git_*` · 14 tools</sub> | Gitea pull requests, CI logs and release tags; one call rebases, waits for CI and merges. |
+| **A shared board**<br/><sub>`board_*` `agents_*` · 20 tools</sub> | One board for me and the agents, so two of them don't edit the same thing at once. |
+| **Memory**<br/><sub>`memory_*` · 11 tools</sub> | Things one of them learned that the others should know. |
+| **What the agents did**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A log of every call, and what led to it. |
+
+> [!NOTE]
+> I also use two iPhone apps of mine with it that aren't public: Server, for approving things with Face ID, and Duet, for to-dos. Without them, approve with `sb approve <id>` on the Mac, and leave `duet_*` and `elevate_*` out of your policy.
+
+**What using it looks like**
 
 <p align="center">
   <picture>
@@ -45,44 +136,6 @@ Other things I can ask:
 | *"Who else is editing this repo?"* | `agents_list` | The other agent sessions, and the files each has claimed |
 | *"Why did Sonarr restart at 3am?"* | `audit_trace` | The chain from the restart back to the agent that caused it |
 
-## How it fits together
-
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, Antigravity, ChatGPT and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 253 typed tools, keeps an audit log and shared names, and reaches Plex, Apple Home, PlayStation 5, Things 3, notes and recipes, and the Mac mini and Raspberry Pi." width="100%">
-  </picture>
-</p>
-
-Hosted Claude and ChatGPT can connect through an optional [OAuth front door](docs/REMOTE.md), with each sign-in approved on your phone. It is off by default.
-
-Because they all share it, they also share what they know. If I explain once what I mean by "the bedroom lights", every one of them knows.
-
-## What it can do
-
-You don't need all of this. Turn on the ones you use. There's more about each one [further down](#more-about-each-one).
-
-| Area | What it does |
-| --- | --- |
-| **Servers**<br/><sub>`ops_*` · 22 tools</sub> | Health checks every minute, alerts, logs, restarts and Homebrew updates for a Mac and a Raspberry Pi. |
-| **Disks**<br/><sub>`storage_*` · 3 tools</sub> | Free space, what fills a disk, days until full, and SMART warnings. |
-| **Movies and TV**<br/><sub>`media_*` · 18 tools</sub> | Plex, Seerr and Tautulli: find, request, continue, and see what is playing where. |
-| **Home**<br/><sub>`home_*` `routines_*` · 56 tools</sub> | Apple Home lights, scenes and locks, plus routines an agent drafts and you approve. |
-| **Vacuum**<br/><sub>`vacuum_*` · 6 tools</sub> | A Roborock by room name: start, pause, dock, map, history and worn parts. |
-| **PlayStation**<br/><sub>`console_*` · 6 tools</sub> | PS5 on, off, temperature and storage; launch or close a game. |
-| **Music**<br/><sub>`music_*` · 16 tools</sub> | Apple Music library reports, playlists, smart playlists, artwork and playback. |
-| **To-dos and calendar**<br/><sub>`tasks_*` `reminders_*` `calendar_*` · 20 tools</sub> | Things 3, Apple Reminders and Calendar: read, add, edit, complete. |
-| **Notes, recipes and books**<br/><sub>`notes_*` `recipes_*` `books_*` `context_*` · 15 tools</sub> | Apple Notes, an Obsidian vault, recipes and books, and your own names for things. |
-| **Network**<br/><sub>`dns_*` · 9 tools</sub> | AdGuard Home: what it blocked and for whom, allow or block a domain, pause it. |
-| **Weather**<br/><sub>`weather_*` · 4 tools</sub> | Now, hourly, 7-day and alerts from the US National Weather Service. |
-| **Code**<br/><sub>`git_*` · 14 tools</sub> | Gitea pull requests, CI logs and release tags; one call rebases, waits for CI and merges. |
-| **A shared board**<br/><sub>`board_*` `agents_*` · 20 tools</sub> | One board for me and the agents, so two of them don't edit the same thing at once. |
-| **Memory**<br/><sub>`memory_*` · 11 tools</sub> | Things one of them learned that the others should know. |
-| **What the agents did**<br/><sub>`audit_*` `alerts_*` `jobs_*` · 9 tools</sub> | A log of every call, and what led to it. |
-
-> [!NOTE]
-> I also use two iPhone apps of mine with it that aren't public: Server, for approving things with Face ID, and Duet, for to-dos. Without them, approve with `sb approve <id>` on the Mac, and leave `duet_*` and `elevate_*` out of your policy.
-
 **Works with**
 
 ![Claude Code](https://img.shields.io/badge/Claude_Code-D97757?style=flat-square&logo=claude&logoColor=white)
@@ -103,32 +156,9 @@ You don't need all of this. Turn on the ones you use. There's more about each on
 ![AdGuard Home](https://img.shields.io/badge/AdGuard_Home-68BC71?style=flat-square&logo=adguard&logoColor=white)
 ![ntfy](https://img.shields.io/badge/ntfy-317F6F?style=flat-square&logo=ntfy&logoColor=white)
 
-## Permissions
+Hosted Claude and ChatGPT can connect through an optional [OAuth front door](docs/REMOTE.md), with each sign-in approved on your phone. It is off by default.
 
-- **One token per agent.** A read-only reviewer can't restart anything. The phone assistant can dim lights but can't unlock doors.
-- **Approvals are exact.** A yes covers one agent, one tool and one set of arguments, once, then expires.
-- **The policy is a file you own.** Anything it doesn't mention is refused.
-- **No `exec`.** No shell, no raw HTTP passthrough, no Docker socket, no reboot, and nothing to do with money.
-- **Service credentials stay in owner-only files.** Note contents never enter the audit log; agents must move any secrets they find straight into secure configuration.
-- **One signed macOS helper** holds the Calendar, Reminders, Things, Apple Notes, Music and network permissions, so terminals and agents don't need them.
-
-More in the [security model](docs/SECURITY.md).
-
-## Quick start
-
-```sh
-git clone https://github.com/shhish/switchboard && cd switchboard
-python3 -m venv .venv && .venv/bin/pip install -e '.[dev]'
-mkdir -m 700 -p ~/.config/switchboard
-cp config/config.example.yaml ~/.config/switchboard/config.yaml   # keep what you run
-cp config/policy.example.yaml ~/.config/switchboard/policy.yaml   # who may do what
-chmod 600 ~/.config/switchboard/*.yaml
-.venv/bin/sb token create codex
-.venv/bin/sb serve &
-.venv/bin/sb --client codex call ops_health --json '{}'
-```
-
-Then add `sb mcp-stdio --client <agent>` as an MCP server in each agent. Deploying also links the [skills](skills/) and syncs one [rules block](docs/agent-rules.md) into Claude Code, Codex and Antigravity, so a new agent gets the tools and house rules in one step. Agents that read the MCP skills extension (Claude on the web, Claude Code, ChatGPT) also get the same skills straight from the server, with digests. [Setup](docs/SETUP.md) covers the macOS helper, the Pi agent, monitoring and rollback.
+They also share what they know. If I explain once what I mean by "the bedroom lights", every one of them knows. Deploying links the [skills](skills/) and one [rules block](docs/agent-rules.md) into Claude Code, Codex and Antigravity, so a new agent gets the tools and the house rules in one step.
 
 ## More about each one
 

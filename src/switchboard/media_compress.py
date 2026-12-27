@@ -168,7 +168,7 @@ class MediaCompress:
                     if code == 2
                     else "Compression command failed",
                 )
-            from .server import load_json
+            from .wire import load_json
 
             data = load_json(stdout)
             if not isinstance(data, dict):

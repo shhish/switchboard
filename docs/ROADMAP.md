@@ -5,6 +5,15 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Add your own (2026-12-27)
+
+- [x] Any MCP server, local or over HTTPS, can be added from `config.yaml`. Its tools get
+  the same names, scopes, approvals and audit as the built-in ones.
+- [x] `sb mcp list|show|share|unshare`: nothing reaches an agent until the owner shares it,
+  and a tool whose definition changes is switched off until it is shared again.
+- [x] Agents can have any name, not only the ones Switchboard shipped with.
+- [ ] Browser sign-in (OAuth) for remote servers, and per-agent accounts.
+
 ## Tune-up from real agent use (2026-12-24)
 
 Measured over 14 days of agent transcripts and the audit log.

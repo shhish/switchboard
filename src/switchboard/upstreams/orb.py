@@ -64,7 +64,7 @@ class OrbUpstream:
 
     async def request(self, client, method, params, *, version="2026-07-28", meta=None):
         from ..protocol import CAPABILITIES_KEY, MODERN_VERSION, VERSION_KEY, request_headers
-        from ..server import load_json
+        from ..wire import load_json
 
         if method not in METHODS:
             raise CapabilityError("unknown_capability", "Unknown Orb method")

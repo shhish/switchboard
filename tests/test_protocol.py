@@ -401,7 +401,7 @@ async def test_legacy_headers_optional_but_modern_mirrors_required(server, confi
 async def test_stdio_emits_tools_list_changed_when_catalog_changes(config):
     from aiohttp import web
 
-    from switchboard.server import CATALOG_HEADER
+    from switchboard.wire import CATALOG_HEADER
 
     from .conftest import running_app
 

@@ -1,6 +1,5 @@
 """Switchboard-owned service probes and read-only diagnostics."""
 
-from ..auth import CLIENTS
 from ..config import DEFAULT_BACKENDS
 from ..doctor import diagnose
 from ..memory_subjects import MemorySubject
@@ -138,13 +137,13 @@ def register(registry):
         timeout_s=60,
         output_schema=output(
             checks=CHECKS,
-            tokens=obj({name: CHECK for name in CLIENTS}),
+            # Keyed by client or server name, which the owner chooses.
+            tokens={"type": "object"},
             backends=obj({name: BACKEND_CHECK for name in DEFAULT_BACKENDS if name != "health"}),
             upstreams=obj(
                 {
-                    "orb": obj(
-                        {**CHECK["properties"], "clients": obj({name: CHECK for name in CLIENTS})}
-                    )
+                    "orb": obj({**CHECK["properties"], "clients": {"type": "object"}}),
+                    "mcp": {"type": "object"},
                 }
             ),
             limitations={"type": "array", "items": {"type": "string"}},

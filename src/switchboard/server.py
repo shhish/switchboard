@@ -1,8 +1,6 @@
 """Loopback-only authenticated HTTP adapters; all capability calls enter Core."""
 
 import ipaddress
-import json
-import math
 from collections import defaultdict, deque
 from dataclasses import replace
 from time import monotonic
@@ -14,35 +12,9 @@ from .domains.duet import MAX_SNAPSHOT_BYTES
 from .errors import CapabilityError
 from .execution import Execution
 from .http_mcp import mcp_response, parse
+from .wire import MAX_REQUEST
 
-MAX_REQUEST = 64 * 1024
 CLIENT_KEY = web.RequestKey("client", str)
-
-
-def load_json(value):
-    def unique(pairs):
-        result = {}
-        for key, item in pairs:
-            if key in result:
-                raise ValueError("Duplicate JSON key")
-            result[key] = item
-        return result
-
-    def invalid(_):
-        raise ValueError("Non-finite JSON number")
-
-    def finite_float(number):
-        result = float(number)
-        if not math.isfinite(result):
-            raise ValueError("Non-finite JSON number")
-        return result
-
-    return json.loads(
-        value, object_pairs_hook=unique, parse_constant=invalid, parse_float=finite_float
-    )
-
-
-CATALOG_HEADER = "X-Switchboard-Catalog"
 
 
 def create_app(core):

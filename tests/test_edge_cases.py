@@ -1,5 +1,6 @@
 import asyncio
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -11,7 +12,7 @@ from switchboard.config import Config
 from switchboard.protocol import CAPABILITIES_KEY, VERSION_KEY, request_headers
 from switchboard.registry import Capability
 from switchboard.schema import obj
-from switchboard.server import load_json
+from switchboard.wire import load_json
 
 from .conftest import bearer, change_policy
 
@@ -214,3 +215,14 @@ async def test_bad_transport_json_and_missing_header_and_owner_routes(server, co
         assert response.status == 403
         response = await session.get(url + path, headers=bearer(config, "owner"))
         assert response.status == 200
+
+
+def test_stdio_bridge_does_not_load_the_server():
+    """Every agent session keeps one bridge alive; the server's imports cost it 14 MB."""
+    code = (
+        "import sys, switchboard.config, switchboard.entry, switchboard.stdio;"
+        "print([m for m in sys.modules if m.startswith('switchboard.domains')"
+        " or m in ('switchboard.server', 'switchboard.cli', 'aiohttp.web')])"
+    )
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert out.stdout.strip() == "[]"

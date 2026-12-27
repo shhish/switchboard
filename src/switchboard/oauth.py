@@ -13,7 +13,7 @@ import secrets
 import time
 from urllib.parse import urlencode, urlsplit
 
-from .auth import CLIENTS
+from .auth import valid_client
 from .public_config import allowed_redirect, client_name
 
 SCOPES = ["mcp"]
@@ -242,7 +242,7 @@ class OAuth:
         ):
             raise OAuthError("invalid_grant")
         identity = identity or row["identity"]
-        if identity not in set(CLIENTS) - {"owner"}:
+        if not valid_client(identity) or identity == "owner":
             raise OAuthError()
         self.core.policy.client(identity)
         return row, identity

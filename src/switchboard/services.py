@@ -15,6 +15,7 @@ from . import _monitor_probe, host_pressure, hostcmd, remote
 from .audit import redact
 from .config import allowed_log_path, validate_services
 from .errors import CapabilityError
+from .footprint import footprint_mb
 
 TAIL_LIMIT = 2 * 1024 * 1024
 # Longest LaunchAgent ExitTimeOut here is 330 s (OpenClaw); then launchd sends SIGKILL.
@@ -181,6 +182,11 @@ class Services:
         self.poll_interval = poll_interval
         self.poll_timeout = poll_timeout
         self.sleep = sleep
+        self.footprint = footprint_mb
+
+    def with_memory(self, row):
+        memory = self.footprint(row["pid"])
+        return row if memory is None else {**row, "memory_mb": memory}
 
     def resolve_service(self, name):
         services = validate_services(
@@ -412,6 +418,7 @@ class Services:
             # Docker Desktop PIDs live in its VM; matching them to host processes is wrong.
             if row["runtime"] not in ("docker", "remote") and (metric := metrics.get(row["pid"])):
                 row.update(cpu_percent=metric["cpu_percent"], rss_mb=metric["rss_mb"])
+                row.update(self.with_memory(row))
             probe = setting.get("probe")
             row["silenced"] = bool(probe and self.core.monitor.silenced(probe, time.time()))
             if probe:
@@ -561,9 +568,12 @@ class Services:
                 )
             except ValueError:
                 pass
-        rows = processes(ps)
+        rows = [self.with_memory(row) for row in processes(ps)]
         result["top_cpu"] = sorted(rows, key=lambda p: p["cpu_percent"], reverse=True)[:8]
         result["top_rss"] = sorted(rows, key=lambda p: p["rss_mb"], reverse=True)[:8]
+        result["top_memory"] = sorted(
+            rows, key=lambda p: p.get("memory_mb", p["rss_mb"]), reverse=True
+        )[:8]
         result["disks"] = disk_rows or []
         result["unavailable"] = [
             argv[0].rsplit("/", 1)[-1] + ":" + argv[-1]

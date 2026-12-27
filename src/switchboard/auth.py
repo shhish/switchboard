@@ -4,11 +4,14 @@ import hashlib
 import hmac
 import ipaddress
 import os
+import re
 import secrets
 import stat
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# Names the examples and defaults use. Any other well-formed name works the same way: a
+# client exists once policy.yaml lists it and it has a token.
 CLIENTS = (
     "dot",
     "orb",
@@ -22,6 +25,19 @@ CLIENTS = (
     "dream",
     "remote",
 )
+
+
+# Names the audit log uses for callers that are not agents.
+RESERVED_CLIENTS = frozenset({"anonymous", "system", "monitor", "routine", "scene"})
+
+
+def valid_client(name):
+    """True for a name a client may have (it is also a file name and an audit label)."""
+    return (
+        isinstance(name, str)
+        and re.fullmatch(r"[a-z][a-z0-9-]{1,31}", name) is not None
+        and name not in RESERVED_CLIENTS
+    )
 
 
 SECRET_MAX_BYTES = 1024 * 1024
@@ -68,8 +84,8 @@ def private_dir(path):
 
 
 def create_token(directory, client):
-    if client not in CLIENTS:
-        raise ValueError("Unknown client")
+    if not valid_client(client):
+        raise ValueError("Client names use 2 to 32 lowercase letters, digits and hyphens")
     private_dir(directory)
     path = directory / f"{client}.token"
     fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
@@ -99,9 +115,12 @@ class Tokens:
                 return
         except OSError:
             return
-        for client in CLIENTS:
+        for path in sorted(self.directory.glob("*.token")):
+            client = path.name.removesuffix(".token")
+            if not valid_client(client):
+                continue
             try:
-                value = read_token(self.directory / f"{client}.token")
+                value = read_token(path)
                 self.hashes[client] = hashlib.sha256(value.encode()).digest()
             except (OSError, ValueError, UnicodeError):
                 continue

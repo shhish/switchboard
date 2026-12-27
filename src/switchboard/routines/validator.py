@@ -6,7 +6,6 @@ approval binds) must all be held by the author.
 """
 
 from ..errors import CapabilityError
-from ..schema import validate
 from .evaluate import Unresolved
 from .language import (
     EVENTS,
@@ -137,7 +136,7 @@ def check(core, definition, index, scenes, author, model=EMPTY_MODEL, values=Non
                 )
             else:
                 try:
-                    validate(step["args"], cap.input_schema)
+                    cap.check_arguments(step["args"], wire=False)
                 except CapabilityError:
                     problems.append(f"{where}: arguments don't match {cap.name}'s schema")
             if cap.tier == "approval":

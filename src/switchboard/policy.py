@@ -7,7 +7,7 @@ from pathlib import Path
 
 import yaml
 
-from .auth import CLIENTS
+from .auth import valid_client
 from .errors import CapabilityError
 
 
@@ -44,7 +44,7 @@ class Policy:
             if not isinstance(data, dict) or set(data) - {"clients", "allowlists"}:
                 raise ValueError
             clients = data.get("clients", {})
-            if not isinstance(clients, dict) or set(clients) - set(CLIENTS):
+            if not isinstance(clients, dict) or not all(map(valid_client, clients)):
                 raise ValueError
             for rule in clients.values():
                 if not isinstance(rule, dict) or set(rule) - {

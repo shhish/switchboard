@@ -47,6 +47,8 @@ Also fix ops problems (crash loops, noisy logs, stale config) when you find them
 - The public listener is the only path for non-loopback clients: OAuth-only, off by default;
   enabling it or adding redirect/CIMD allowlist entries is owner-only.
 - Never add generic shell/exec or raw HTTP passthrough tools.
+- `mcp_servers` is the owner's choice of outside servers. Agents never add one, share its
+  tools or touch `mcp-tools.yaml`; propose it instead. The rules here still bind built-in tools.
 - Root commands go only through `native/elevate`, which runs only what a paired phone signed.
 - **No finance/trading capabilities ever**, including read-only finance status:
   All finance integrations are out of scope. `ops_health`
@@ -75,6 +77,9 @@ Agree interface changes with its maintainer before implementing them.
 
 - `src/switchboard/`: core and typed registry, policy/auth, SQLite stores,
   backend clients, doctor; `domains/` has one declaration/handler module per domain.
+  `upstreams/servers.py` turns an added MCP server's shared tools into ordinary
+  capabilities; `mcp_config.py` checks its settings and stays import-light, because every
+  stdio bridge loads it.
 - `protocol.py`, `server.py`, `stdio.py`, `cli.py`: adapters only.
 - `tests/`: contract, security, state, HTTP and subprocess tests.
 - `config/`: examples only; `skills/`: canonical workflow text;

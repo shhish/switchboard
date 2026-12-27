@@ -11,7 +11,7 @@ import aiohttp
 from .auth import local_url, read_token
 from .client_timeout import DEFAULT_TIMEOUT_S, request_timeout_s
 from .protocol import error_response, request_headers
-from .server import CATALOG_HEADER, MAX_REQUEST, load_json
+from .wire import CATALOG_HEADER, MAX_REQUEST, load_json
 
 MAX_RESPONSE = 2 * 1024 * 1024
 

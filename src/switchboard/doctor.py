@@ -193,12 +193,19 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
             await orb.close()
     else:
         orb_status = await orb.status()
+    if core is not None:
+        added = core.servers.status()
+    else:
+        from .upstreams.servers import inspect
+
+        added = await inspect(config) if config.mcp_servers else {}
     all_checks = [
         *remote_checks,
         *checks.values(),
         *token_checks.values(),
         *backends_status.values(),
         orb_status,
+        *added.values(),
     ]
     # A backend switched off on purpose, or an optional app that is closed, is not a fault.
     healthy = ("ok", "disabled", "info", "not_running")
@@ -209,7 +216,7 @@ async def diagnose(config, backends, policy, orb=None, monitor=None, *, core=Non
         "checks": checks,
         "tokens": token_checks,
         "backends": backends_status,
-        "upstreams": {"orb": orb_status},
+        "upstreams": {"orb": orb_status, "mcp": added},
         "limitations": [
             "Orb cards notify only; use owner CLI or trusted client to resolve",
             "HomeRelay scene contents are hidden; sensitive scene targets cannot be detected",

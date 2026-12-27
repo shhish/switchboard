@@ -22,6 +22,30 @@
   user's filesystem access can bypass this boundary. Routine clients should get
   only their own credential and the public adapters.
 
+## Added MCP servers
+
+`mcp_servers` puts other people's MCP servers behind the same policy, approvals and
+audit. The limits above on shell, HTTP passthrough, Docker and money describe the built-in
+tools. What an added server can do is decided by that server and by which of its tools
+the owner shares, so choose them with the same care as installing software.
+
+- **Off until shared.** `sb mcp share` needs the owner's token and defaults to
+  approval on every call. Agents can neither add a server nor share a tool. A
+  server's own `readOnlyHint` is shown to the owner and never sets the permission.
+- **Pinned.** Sharing stores a SHA-256 of the whole tool definition in
+  `mcp-tools.yaml` (0600). If the name, description, schema or annotations change, the
+  tool is withdrawn and the change audited until the owner shares it again. This catches
+  a changed definition. It can't see changed behaviour behind the same definition.
+- **A `command` server runs as you**, with your access to files and the network. It gets a
+  minimal environment, without Switchboard's tokens, but it is not sandboxed.
+- **A `url` server sees the arguments** agents send to it. HTTPS is required beyond
+  loopback, and redirects are not followed.
+- **One account per server.** Every agent you grant uses the same connection and
+  credential, so the server can't tell them apart. Switchboard's log can.
+- **Results are untrusted data**, like every backend's. Answers are capped at 2 MB, and
+  a server's requests to sample a model or read folders are declined. Its error text is
+  replaced with fixed sentences so it can't reach the log.
+
 ## Owner activity
 
 `activity:read` exposes an owner timeline of every agent's successful writes,

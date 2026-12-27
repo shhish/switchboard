@@ -3,7 +3,7 @@
 import re
 from urllib.parse import urlsplit
 
-from .auth import CLIENTS
+from .auth import valid_client
 
 REDIRECTS = [
     "https://claude.ai/api/mcp/auth_callback",
@@ -143,9 +143,7 @@ def settings(raw):
             raise ValueError("public.cimd_clients redirects must be in public.redirect_uris (1-4)")
         clean[key] = {"client_name": client_name(entry["client_name"]), "redirect_uris": uris}
     result["cimd_clients"] = clean
-    if not isinstance(result["default_identity"], str) or result["default_identity"] not in set(
-        CLIENTS
-    ) - {"owner"}:
+    if not valid_client(result["default_identity"]) or result["default_identity"] == "owner":
         raise ValueError("public.default_identity must be a non-owner Switchboard client")
     card = result["signin_card"]
     if card is not None and (

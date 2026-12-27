@@ -5,8 +5,15 @@ from ..schema import obj, string
 from .common import array, output
 
 NUMBER = {"type": "number", "minimum": 0}
+# memory_mb includes compressed pages; rss_mb does not. Absent for other users' processes.
 PROCESS = obj(
-    {"pid": {"type": "integer"}, "cpu_percent": NUMBER, "rss_mb": NUMBER, "name": string(300)},
+    {
+        "pid": {"type": "integer"},
+        "cpu_percent": NUMBER,
+        "rss_mb": NUMBER,
+        "memory_mb": NUMBER,
+        "name": string(300),
+    },
     ("pid", "cpu_percent", "rss_mb", "name"),
 )
 SERVICE = obj(
@@ -24,6 +31,7 @@ SERVICE = obj(
         "docker_health": {"type": "string", "enum": ["starting", "healthy", "unhealthy"]},
         "cpu_percent": NUMBER,
         "rss_mb": NUMBER,
+        "memory_mb": NUMBER,
         "probe_status": {"type": "string", "enum": ["up", "degraded", "down", "unknown"]},
         "silenced": {"type": "boolean"},
         "reason": string(100),
@@ -79,6 +87,7 @@ SNAPSHOT = output(
     ),
     top_cpu=array(PROCESS),
     top_rss=array(PROCESS),
+    top_memory=array(PROCESS),
     unavailable=array(string()),
     hostname=string(253),
     kernel=string(200),
@@ -98,7 +107,7 @@ SNAPSHOT = output(
     ),
 )
 SNAPSHOT["properties"]["load_averages"]["maxItems"] = 3
-for _key, _limit in (("top_cpu", 8), ("top_rss", 8), ("disks", 20)):
+for _key, _limit in (("top_cpu", 8), ("top_rss", 8), ("top_memory", 8), ("disks", 20)):
     SNAPSHOT["properties"][_key]["maxItems"] = _limit
 
 HOST_CHECKS = output(
@@ -165,9 +174,10 @@ def register(registry):
         "ops_service_status",
         "Configured service status",
         "Configured service runtime and process status. Use when diagnosing one or all "
-        "configured services. Requires ops:diagnose. Returns runtime, process metrics, probe "
-        "state and silence. Apps use launchctl bundle labels, with a process fallback for Plex. "
-        "Remote status batches once per configured host. Failed lookups report unknown.",
+        "configured services. Requires ops:diagnose. Returns runtime, CPU, probe state, silence "
+        "and memory_mb (real use; rss_mb omits compressed memory). Apps use launchctl bundle "
+        "labels, with a process fallback for Plex. Remote status batches once per configured "
+        "host. Failed lookups report unknown.",
         obj({"service": SERVICE_NAME}),
         scope="ops:diagnose",
         timeout_s=30,
@@ -216,9 +226,9 @@ def register(registry):
         "Host resource snapshot",
         "Mac and remote host resources and Mac pressure. Use when diagnosing resources or "
         "checking before builds/QA. Requires ops:diagnose. Returns load, uptime, top eight "
-        "CPU/RSS processes (basenames only) and Mac pressure: busy at kernel 2 or load/core >4, "
-        "critical at kernel 4 or load/core >10. Swap is informational. Missing pressure "
-        "readings are null; disk scan failures appear in unavailable.",
+        "processes by CPU, RSS and memory (compressed included; basenames only) and pressure: "
+        "busy at kernel 2 or load/core >4, critical at kernel 4 or load/core >10. Missing "
+        "readings are null; failures appear in unavailable.",
         obj({"host": SERVICE_NAME}),
         scope="ops:diagnose",
         timeout_s=25,
