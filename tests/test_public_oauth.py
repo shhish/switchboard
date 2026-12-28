@@ -443,6 +443,30 @@ async def test_signin_action_and_phone_denial(board_api):
     assert oauth.status(row["id"]) == {"status": "denied"}
 
 
+@pytest.mark.parametrize("choice,status", [("yes", "approved"), ("no", "denied")])
+@pytest.mark.parametrize("column", ["Done", "Needs you"])
+async def test_signin_borrows_a_finished_card(board_api, column, choice, status):
+    core, state = board_api[0], board_api[1]
+    oauth = enable(core, signin_card="project#1")
+    change_policy(
+        core.config,
+        lambda p: p["clients"]["cortex"]["scopes"].extend(["board:read", "board:answer"]),
+    )
+    state["issues"][1]["state"] = "closed"
+    state["members"][1001] = column
+    row = oauth.authorize(args(registration(oauth)))
+    await oauth.ask(row)
+    row = oauth.request(row["id"])
+    assert row["status"] == "pending"
+    assert (state["issues"][1]["state"], state["members"][1001]) == ("open", "Needs you")
+    result = await core.call(
+        "cortex", "board_answer", {"ask_id": row["ask_id"], "answer": {"choice": [choice]}}
+    )
+    assert result["status"] == "ok", result
+    assert oauth.request(row["id"])["status"] == status
+    assert (state["issues"][1]["state"], state["members"][1001]) == ("closed", "Done")
+
+
 async def test_action_expiry_and_withdrawal(board_api):
     core = board_api[0]
     oauth = enable(core, signin_card="project#1")

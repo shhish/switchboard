@@ -601,7 +601,7 @@ def test_timeouts_need_a_longer_streak_than_hard_failures(config):
 def test_storage_reminders_repeat_daily(config):
     storage, _, monitor = setup_monitor(config)
     try:
-        disk = {"name": "storage:disk-x", "label": "server3", "storage_detail": "99% used"}
+        disk = {"name": "storage:disk-x", "label": "Backups", "storage_detail": "99% used"}
         for now in (0, 60, 6 * 3600 + 60):
             with storage.db:
                 monitor.transition(disk, "down", now)

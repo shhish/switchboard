@@ -386,7 +386,7 @@ async def test_status_fixed_fields(compression, status):
     "args",
     [
         {},
-        {"tmdb_id": 1, "path": "/Volumes/server/Movie.mkv"},
+        {"tmdb_id": 1, "path": "/Volumes/media/Movie.mkv"},
         {"tmdb_id": 0},
         {"tmdb_id": 10**9 + 1},
         {"tmdb_id": True},
@@ -501,9 +501,8 @@ def test_config_defaults_and_examples(config):
     for client in set(policy["clients"]) - {"cortex", "deepseek", "dream", "remote"}:
         assert {"media:compress", "media:compress_read"} <= set(policy["clients"][client]["scopes"])
     assert policy["allowlists"]["media"]["compress_roots"] == [
-        "/Volumes/server",
-        "/Volumes/server2",
-        "/Volumes/server3",
+        "/Volumes/media",
+        "/Volumes/media2",
     ]
     example = yaml.safe_load(Path("config/config.example.yaml").read_text())
     assert example["backends"]["media_compress"] == DEFAULT_BACKENDS["media_compress"]

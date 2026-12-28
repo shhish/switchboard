@@ -118,12 +118,6 @@ Measured over 14 days of agent transcripts and the audit log.
 - [x] Run advisor checks and walk storage in the background. Decide notice
   eligibility at creation and queue notices through routine notifications.
   Omit expired notices when building the digest.
-- Calibration used a read-only journal sample on December 9. All five unlock
-  targets had a relock target 1.7–2.8 seconds later and a foyer occupancy onset
-  1.5–2.7 seconds later. Raw motion and physical lock state were absent
-  from the sampled journal. The sample supplied timing evidence without
-  confirming any walks or physical lock direction. HomeRelay history fills
-  those missing signals where available.
 
 ## Workflow language, home notifications and vacation replay (2026-12-08)
 

@@ -71,7 +71,7 @@ allowlists:
     books: []  # LazyLibrarian book IDs when allow_all is false.
     # Compression path admission always checks these roots, independent of allow_all.
     # TMDB admission requires a read-only file resolver; currently use a library path.
-    compress_roots: [/Volumes/server, /Volumes/server2, /Volumes/server3]
+    compress_roots: [/Volumes/media, /Volumes/media2]
   plex:
     # Watch state is reversible (mark_unwatched), so allow_all admits any rating key.
     # Shows/seasons affect all contained episodes. Set allow_all false to require

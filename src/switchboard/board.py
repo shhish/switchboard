@@ -1434,7 +1434,8 @@ class Board:
                 option["image"] = option["id"] in option_pictures
             board, issue, column = await self.lookup(repo, number)
             summary = self.summary(issue, repo, column)
-            if issue["state"] != "open" or column == "Done":
+            finished = issue["state"] != "open" or column == "Done"
+            if finished and not signin:
                 raise CapabilityError("invalid_arguments", "reopen the card first")
             if not is_capability and summary["asks_open"] >= 5:
                 raise CapabilityError("invalid_arguments", "At most five open asks per card")
@@ -1450,6 +1451,8 @@ class Board:
                     if previous
                     else ("In progress" if summary["claimed_by"] else "Up next")
                 )
+            if finished:
+                return_column = "Done"  # A sign-in borrows its finished card, then puts it back.
             ask_id = "ask_" + secrets.token_hex(8)
             if spec.get("action", {}).get("type") == "run_as_root":
                 from .elevate import sign_action
@@ -1459,6 +1462,8 @@ class Board:
                 self.copy_pictures(ask_id, pictures)
                 if column != "Needs you":
                     await self.move_ask_card(board, issue, "Needs you")
+                if issue["state"] != "open":
+                    await self.set_issue_state(repo, number, "open")
                 prompt = escape_inline(spec["prompt"]) if is_capability else spec["prompt"]
                 lines = [f"**{client}** asks: {prompt}"]
                 if spec["detail"] and not is_capability:
@@ -1567,6 +1572,11 @@ class Board:
             f"{board['prefix']}/issues/{issue['id']}/move",
             method="POST",
             payload={"column_id": board["columns"][column]},
+        )
+
+    async def set_issue_state(self, repo, number, state):
+        await self.api.request(
+            f"{self.git.path(repo)}/issues/{number}", method="PATCH", payload={"state": state}
         )
 
     async def prune_capability_asks(self):
@@ -1773,6 +1783,8 @@ class Board:
             ):
                 await self.move_ask_card(board, issue, row["return_column"])
                 column = row["return_column"]
+                if column == "Done":
+                    await self.set_issue_state(repo, number, "closed")
             issue = await self.read_issue(repo, number, issue["id"])
             return {
                 "status": "ok",
