@@ -5,6 +5,13 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Lists for hosted chat (2026-12-28)
+
+- [x] `duet_todos` returns the items inside Duet lists, and `duet_list_edit` adds, ticks and
+  unticks them. Duet on the Mac applies the edit within seconds.
+- [x] A sign-in question whose code has expired closes itself, so old ones no longer use up a
+  card's five open questions and block the next sign-in.
+
 ## Add your own (2026-12-27)
 
 - [x] Any MCP server, local or over HTTPS, can be added from `config.yaml`. Its tools get

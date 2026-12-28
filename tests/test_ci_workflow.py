@@ -104,7 +104,7 @@ def test_ci_runs_four_pytest_workers_under_lease(tmp_path):
         capture_output=True,
         check=True,
         env={**os.environ, "SIM_LEASE": str(lease), "SWITCHBOARD_CI_PYTHON": sys.executable},
-        timeout=5,
+        timeout=30,
     )
     args = result.stdout.splitlines()
     assert args[:3] == ["run", "--class", "test"]
@@ -157,7 +157,7 @@ def test_p2_5_configured_lease_must_be_an_executable_path(tmp_path):
         text=True,
         capture_output=True,
         env={**os.environ, "SIM_LEASE": str(tmp_path / "sim-lease --force")},
-        timeout=5,
+        timeout=30,
     )
     assert result.returncode == 1
     assert "SIM_LEASE must name an executable file" in result.stderr

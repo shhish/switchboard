@@ -484,6 +484,8 @@ class OAuth:
         action = {"type": "approve_signin", "request": row["id"], "identity": row["identity"]}
         canonical = self.approval_action(action)
         try:
+            # Expired questions would otherwise fill the card and refuse this one.
+            await self.core.board.prune_signin_asks()
             result = await self.core.board.ask(
                 "public-signin",
                 {

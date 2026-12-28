@@ -47,7 +47,7 @@ DOMAIN_MAP = {
     "dns_": "AdGuard Home DNS statistics and filtering pauses",
     "home_": "Apple Home lights, accessories, rooms and scenes",
     "tasks_": "Things to-dos, projects and areas",
-    "duet_": "Duet projects, open to-dos and inbox delivery",
+    "duet_": "Duet projects, to-dos, and lists such as groceries with their items",
     "reminders_": "Apple Reminders lists, due items and edits",
     "calendar_": "Calendar events, conflicts and edits",
     "notes_": "Markdown vault search and note reads",

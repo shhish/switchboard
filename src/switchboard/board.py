@@ -1627,6 +1627,31 @@ class Board:
                 if self.ask_row(row["ask_id"])["state"] == "open":
                     raise
 
+    async def prune_signin_asks(self):
+        """Close sign-in questions nobody answered in time: they hold a card's open-ask slots."""
+        if self.core.oauth is None:
+            return
+        self.core.oauth.prune()
+        stale = self.core.storage.db.execute(
+            "SELECT board_asks.ask_id FROM board_asks LEFT JOIN oauth_requests "
+            "ON oauth_requests.id=json_extract(spec, '$.action.request') "
+            "WHERE board_asks.state='open' "
+            "AND json_extract(spec, '$.action.type')='approve_signin' "
+            "AND (oauth_requests.id IS NULL OR oauth_requests.status!='pending') "
+            "ORDER BY board_asks.created_at LIMIT 20"
+        ).fetchall()
+        for row in stale:
+            try:
+                await self.finish_ask(
+                    "Switchboard",
+                    {"ask_id": row["ask_id"]},
+                    withdraw=True,
+                    retirement="This sign-in is no longer waiting for an answer",
+                )
+            except CapabilityError:
+                if self.ask_row(row["ask_id"])["state"] == "open":
+                    raise
+
     async def finish_ask(self, client, args, *, withdraw=False, retirement=None):
         async with self._write_lock:
             row = self.ask_row(args["ask_id"])
@@ -1732,8 +1757,10 @@ class Board:
                     },
                     ctx=CALL_CONTEXT.get() or Execution.new("owner"),
                 )
-            if stored_action.get("type") == "approve_signin" and (
-                withdraw or answer.get("choice") != ["yes"]
+            if (
+                stored_action.get("type") == "approve_signin"
+                and retirement is None
+                and (withdraw or answer.get("choice") != ["yes"])
             ):
                 self.core.oauth.deny(stored_action["request"])
             with self.core.storage.db as db:

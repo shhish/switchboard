@@ -186,6 +186,11 @@ class Core:
                         await self.board.prune_root_asks()
                 except Exception:
                     log.warning("Could not retire expired root asks")
+                try:
+                    async with asyncio.timeout(30):
+                        await self.board.prune_signin_asks()
+                except Exception:
+                    log.warning("Could not retire expired sign-in asks")
             # Last: it can take seconds, and nothing above should wait for it.
             try:
                 await asyncio.to_thread(self.audit.compress_oldest)

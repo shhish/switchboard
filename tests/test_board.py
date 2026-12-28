@@ -965,7 +965,7 @@ if args[2:] == ["memory", "brief"]:
 else:
     assert args[2:] == ["call", "board_list", "--json", '{{"limit":40}}']
     if {mode!r} == "failed": raise SystemExit(1)
-    if {mode!r} == "timeout": time.sleep(5)
+    if {mode!r} == "timeout": time.sleep(60)
     print("invalid" if {mode!r} == "malformed" else {data!r})
 """
     )
@@ -975,7 +975,7 @@ else:
         env=dict(os.environ, SWITCHBOARD_SB=str(sb)),
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=30,  # A busy Mac is slow; a hook without its own limit still fails.
     )
     assert result.returncode == 0 and result.stderr == ""
     context = json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]

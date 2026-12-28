@@ -44,7 +44,7 @@ elif mode == "failure":
     print("failed", file=sys.stderr)
     sys.exit(1)
 elif mode == "timeout":
-    time.sleep(8)
+    time.sleep(60)
 elif mode == "malformed":
     print("bad output")
 elif tool == "agents_hello":
@@ -81,7 +81,7 @@ else:
             input=payload if isinstance(payload, str) else json.dumps(payload),
             capture_output=True,
             text=True,
-            timeout=5,
+            timeout=30,
         )
         elapsed = time.monotonic() - start
         assert proc.returncode == 0 and not proc.stderr

@@ -8,9 +8,9 @@
 ![Python](https://img.shields.io/badge/Python-3.13+-3776AB?style=flat-square&logo=python&logoColor=white)
 ![macOS](https://img.shields.io/badge/macOS-host-000000?style=flat-square&logo=apple&logoColor=white)
 ![MCP](https://img.shields.io/badge/MCP-server-8A2BE2?style=flat-square)
-![253 tools](https://img.shields.io/badge/tools-253-success?style=flat-square)
+![256 tools](https://img.shields.io/badge/tools-256-success?style=flat-square)
 
-[Permissions](#permissions) · [Add your own](#add-your-own) · [What I've connected](#what-ive-connected) · [All 253 tools](docs/CAPABILITIES.md)
+[Permissions](#permissions) · [Add your own](#add-your-own) · [What I've connected](#what-ive-connected) · [All 256 tools](docs/CAPABILITIES.md)
 
 </div>
 
@@ -23,7 +23,7 @@ What you connect is up to you. Mine runs my house, media server, to-dos and code
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/readme/how-it-fits-dark.svg">
-    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, ChatGPT, any other MCP client and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 253 typed tools, keeps an audit log and shared names, and reaches any MCP server you add plus Plex, Apple Home, Things 3, Gitea, and the Mac mini and Raspberry Pi." width="100%">
+    <img src="docs/readme/how-it-fits-light.svg" alt="Claude Code, Codex, ChatGPT, any other MCP client and your own scripts call Switchboard on your Mac, which applies policy and approvals, runs 256 typed tools, keeps an audit log and shared names, and reaches any MCP server you add plus Plex, Apple Home, Things 3, Gitea, and the Mac mini and Raspberry Pi." width="100%">
   </picture>
 </p>
 
@@ -88,7 +88,7 @@ To connect an agent, add `sb mcp-stdio --client <agent>` to it as an MCP server.
 
 ## What I've connected
 
-These are the ones I built for my own setup, and they come with it. My agents all get the same 253 tools. Turn on the ones you use, or none of them. There's more about each one [further down](#more-about-each-one).
+These are the ones I built for my own setup, and they come with it. My agents all get the same 256 tools. Turn on the ones you use, or none of them. There's more about each one [further down](#more-about-each-one).
 
 | Area | What it does |
 | --- | --- |
@@ -248,7 +248,7 @@ They also share what they know. If I explain once what I mean by "the bedroom li
 <summary><b>To-dos and calendar</b> · <code>tasks_*</code> <code>duet_*</code> <code>reminders_*</code> <code>calendar_*</code></summary>
 
 - **Things 3:** Today, Inbox, Upcoming, Anytime and search; add, edit (title, notes, when, deadline, project, area, tags) and complete; create projects headlessly, including while locked.
-- **Duet:** read mirrored projects and open to-dos. The iPhone app picks up queued additions and completions on sync. Building projects can use their app’s accent and icon.
+- **Duet:** read mirrored projects, open to-dos and the items inside lists. Duet on the Mac or iPhone picks up queued additions, completions, moves and list edits. Building projects can use their app’s accent and icon.
 - **Reminders:** due and overdue, add (timed or all-day), edit and complete.
 - **Calendar:** upcoming events and conflicts; create and edit, one occurrence of a recurring event at a time. Events with other attendees stay in the Calendar app.
 - Writes only go to the lists and projects your policy allows.

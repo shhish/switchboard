@@ -467,6 +467,34 @@ async def test_signin_borrows_a_finished_card(board_api, column, choice, status)
     assert (state["issues"][1]["state"], state["members"][1001]) == ("closed", "Done")
 
 
+async def test_expired_signin_questions_close_and_never_fill_the_card(board_api):
+    core, state = board_api[0], board_api[1]
+    oauth = enable(core, signin_card="project#1")
+    now = [time.time()]
+    oauth.clock = lambda: now[0]
+    column = state["members"].get(1001)
+    asks = []
+    for _ in range(7):  # Two more than a card's open questions.
+        row = oauth.authorize(args(registration(oauth)))
+        await oauth.ask(row)
+        asks.append(oauth.request(row["id"])["ask_id"])
+        now[0] += 301
+    assert [core.board.ask_row(a)["state"] for a in asks] == ["withdrawn"] * 6 + ["open"]
+    await core.board.prune_signin_asks()
+    assert core.board.ask_row(asks[-1])["state"] == "withdrawn"
+    assert state["members"].get(1001) == column
+    live = oauth.authorize(args(registration(oauth)))
+    await oauth.ask(live)
+    await core.board.prune_signin_asks()
+    live = oauth.request(live["id"])
+    assert live["status"] == "pending"
+    assert core.board.ask_row(live["ask_id"])["state"] == "open"
+    now[0] += 90000  # The request row itself is deleted after a day.
+    await core.board.prune_signin_asks()
+    assert core.board.ask_row(live["ask_id"])["state"] == "withdrawn"
+    assert not oauth.listing()["grants"]
+
+
 async def test_action_expiry_and_withdrawal(board_api):
     core = board_api[0]
     oauth = enable(core, signin_card="project#1")

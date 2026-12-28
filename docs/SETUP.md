@@ -228,6 +228,8 @@ Cortex calls the authenticated loopback `/v1/call/<tool>` API with these argumen
 | `duet_mirror_put` | `{snapshot}` | `stored`, `receivedAt`, `todos`, `projects` |
 | `duet_inbox_pending` | `{}` | `todos` in delivery order |
 | `duet_inbox_ack` | `{ids}` | `acked` (up to 200 IDs per call) |
+| `duet_lines_pending` | `{}` | `lines`: edits with `todo`, `add`, `check` and `uncheck` |
+| `duet_lines_ack` | `{ids}` | `acked` (up to 200 IDs per call) |
 | `duet_apps` | `{}` or `{repo}` | `apps` with `repo`, `name`, `accent`, `icon_sha`, and `icon_png_b64` when requested and available |
 
 The compact UTF-8 snapshot limit is 2 MiB. The phone saves queue items before

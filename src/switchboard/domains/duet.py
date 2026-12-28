@@ -20,9 +20,11 @@ MAX_SNAPSHOT_BYTES = 2 * 1024 * 1024
 MAX_PENDING = 200
 MAX_PROJECTS = 500
 MAX_TODOS = 3000
+MAX_LINES = 500
+MAX_LINE_EDITS = 100
 SYNC_SCOPE = "duet:sync"
-DELIVERY = "when Duet next opens on the owner's phone"
-MOVE_DELIVERY = "within seconds by Duet on the owner's Mac, or when Duet next opens on the phone"
+DELIVERY = "within seconds by Duet on the owner's Mac, or when Duet next opens on the phone"
+LINES_DELIVERY = "within seconds by Duet on the owner's Mac"
 PRIVATE_TODO_FIELDS = frozenset({"title", "note", "project", "new_project"})
 
 BOOL = {"type": "boolean"}
@@ -48,6 +50,7 @@ DONE_ID = {
     "pattern": r"^dd_(?:[0-9a-f]{32}|[0-9A-HJKMNP-TV-Za-hjkmnp-tv-z]{26})(?![\s\S])",
 }
 MOVE_ID = {"type": "string", "pattern": r"^dm_[0-9a-f]{32}(?![\s\S])"}
+LINES_ID = {"type": "string", "pattern": r"^dl_[0-9a-f]{32}(?![\s\S])"}
 NAME = {"type": "string", "maxLength": 200}
 REFERENCE = string(200)
 
@@ -76,6 +79,7 @@ PROJECT = record(
     color={"type": "string"},
     archived=BOOL,
 )
+LINE = record(id=UUID, title=NAME, quantity=NAME, done=BOOL)
 TODO = record(
     id=UUID,
     title=NAME,
@@ -95,15 +99,19 @@ TODO = record(
     created=STAMP,
     updated=STAMP,
 )
+LINES = nullable(rows(LINE, MAX_LINES))
 TODO_RESULT = record(
     **dict(TODO["properties"], when=choices(*TODO["properties"]["when"]["enum"], "upcoming")),
+    lines=LINES,
     project_name=nullable(NAME),
 )
+# Duet builds before list lines leave the key out.
+MIRRORED_TODO = obj({**TODO["properties"], "lines": LINES}, TODO["required"])
 SNAPSHOT = obj(
     {
         "generatedAt": STAMP,
         "projects": rows(PROJECT, MAX_PROJECTS),
-        "todos": rows(TODO, MAX_TODOS),
+        "todos": rows(MIRRORED_TODO, MAX_TODOS),
         "timeZone": string(255),
     },
     ("generatedAt", "projects", "todos"),
@@ -131,6 +139,16 @@ DONE_PROPERTIES = {
 DONE = rows(record(**DONE_PROPERTIES), MAX_PENDING)
 MOVE_PROPERTIES = {**DONE_PROPERTIES, "id": MOVE_ID, "day": DAY}
 MOVES = rows(record(**MOVE_PROPERTIES), MAX_PENDING)
+LINE_TEXTS = rows(REFERENCE, MAX_LINE_EDITS)
+LINE_IDS = rows(UUID, MAX_LINE_EDITS)
+LINES_PROPERTIES = {
+    **DONE_PROPERTIES,
+    "id": LINES_ID,
+    "add": LINE_TEXTS,
+    "check": LINE_IDS,
+    "uncheck": LINE_IDS,
+}
+LINE_EDITS = rows(record(**LINES_PROPERTIES), MAX_PENDING)
 ACCENT = {"type": "string", "pattern": r"^#[0-9A-F]{6}$"}
 APP = obj(
     {
@@ -181,6 +199,8 @@ def validate_snapshot(snapshot):
                 if todo[key] is not None:
                     date.fromisoformat(todo[key])
             if todo["list"] != (todo["openLines"] is not None):
+                raise ValueError
+            if todo.get("lines") is not None and not todo["list"]:
                 raise ValueError
     except (ValueError, ZoneInfoNotFoundError):
         raise CapabilityError(
@@ -239,6 +259,10 @@ def pending_moves(core):
     return read(core, "moves.json", [])
 
 
+def pending_lines(core):
+    return read(core, "lines.json", [])
+
+
 def match_project_name(projects, name):
     key = name.casefold()
     matches = [project for project in projects if project["name"].casefold() == key]
@@ -261,9 +285,24 @@ def resolve_project(projects, reference, *, allow_new=False):
     raise CapabilityError("not_found", f"Duet project not found. Valid projects: {names}{hint}")
 
 
+def keep_lines(snapshot, previous):
+    """Carry over lines an older Duet left out, while the list still has as many open."""
+    known = {todo["id"].lower(): todo.get("lines") for todo in previous["todos"]}
+
+    def kept(todo):
+        lines = known.get(todo["id"].lower())
+        if "lines" in todo or not todo["list"] or lines is None:
+            return todo
+        same = todo["openLines"] == sum(not line["done"] for line in lines)
+        return {**todo, "lines": lines} if same else todo
+
+    return {**snapshot, "todos": [kept(todo) for todo in snapshot["todos"]]}
+
+
 async def mirror_put(core, _client, args):
     snapshot = args["snapshot"]
     validate_snapshot(snapshot)
+    snapshot = keep_lines(snapshot, mirror(core))
     received_at = now().isoformat()
     write(core, "mirror.json", {"snapshot": snapshot, "received_at": received_at})
     return {
@@ -308,6 +347,14 @@ async def moves_pending(core, _client, _args):
 
 async def moves_ack(core, _client, args):
     return acknowledge(core, "moves.json", args["ids"])
+
+
+async def lines_pending(core, _client, _args):
+    return {"status": "ok", "lines": pending_lines(core)}
+
+
+async def lines_ack(core, _client, args):
+    return acknowledge(core, "lines.json", args["ids"])
 
 
 async def projects(core, _client, _args):
@@ -367,8 +414,10 @@ async def todos(core, _client, args):
                 todo["when"] = "upcoming"
         if not matches_when(todo, when, local_day):
             continue
-        if query in todo["title"].casefold() or query in todo["note"].casefold():
-            matches.append({**todo, "project_name": project_names.get(project)})
+        lines = todo.get("lines")
+        texts = [todo["title"], todo["note"], *(line["title"] for line in lines or [])]
+        if any(query in text.casefold() for text in texts):
+            matches.append({**todo, "lines": lines, "project_name": project_names.get(project)})
     return {
         **metadata(snapshot),
         "todos": matches[:limit],
@@ -378,6 +427,7 @@ async def todos(core, _client, args):
         "pending": pending(core),
         "completing": completing,
         "moving": [item["todo"] for item in moves],
+        "pending_lines": pending_lines(core),
     }
 
 
@@ -473,7 +523,7 @@ async def move(core, client, args):
             item = {**item, "id": f"dm_{uuid4().hex}", "day": day, "created": now().isoformat()}
             queue[index] = item
             write(core, "moves.json", queue)
-            return {"status": "queued", **item, "duplicate": True, "delivered": MOVE_DELIVERY}
+            return {"status": "queued", **item, "duplicate": True, "delivered": DELIVERY}
     if len(queue) >= MAX_PENDING:
         raise CapabilityError("duet_moves_full", "Duet already has 200 pending moves")
     item = {
@@ -485,7 +535,68 @@ async def move(core, client, args):
         "created": now().isoformat(),
     }
     write(core, "moves.json", [*queue, item])
-    return {"status": "queued", **item, "duplicate": False, "delivered": MOVE_DELIVERY}
+    return {"status": "queued", **item, "duplicate": False, "delivered": DELIVERY}
+
+
+def find_list(snapshot, reference):
+    key = reference.strip().casefold()
+    lists = [todo for todo in snapshot["todos"] if todo["list"]]
+    matches = [todo for todo in lists if todo["id"].casefold() == key] or [
+        todo for todo in lists if todo["title"].strip().casefold() == key
+    ]
+    if len(matches) > 1:
+        raise CapabilityError("invalid_arguments", "Multiple Duet lists match. Use a list ID.")
+    if not matches:
+        names = ", ".join(todo["title"] for todo in lists) or "none"
+        raise CapabilityError("not_found", f"Duet list not found. Open lists: {names}")
+    return matches[0]
+
+
+def find_line(lines, reference):
+    key = reference.strip().casefold()
+    matches = [line for line in lines if line["id"].casefold() == key] or [
+        line for line in lines if line["title"].strip().casefold() == key
+    ]
+    if len(matches) > 1:
+        raise CapabilityError("invalid_arguments", "Multiple list items match. Use an item ID.")
+    if not matches:
+        raise CapabilityError(
+            "not_found", "List item not found. Nothing was changed. Read the list with duet_todos."
+        )
+    return matches[0]["id"]
+
+
+async def list_edit(core, client, args):
+    todo = find_list(mirror(core), args["list"])
+    add = [text.strip() for text in args.get("add", [])]
+    if not all(add):
+        raise CapabilityError("invalid_arguments", "Duet needs nonblank list items")
+    lines = todo.get("lines")
+    if lines is None and (args.get("check") or args.get("uncheck")):
+        raise CapabilityError("unavailable", "Duet has not shared this list's items yet")
+    check, uncheck = (
+        list(dict.fromkeys(find_line(lines, reference) for reference in args.get(key, [])))
+        for key in ("check", "uncheck")
+    )
+    if not (add or check or uncheck):
+        raise CapabilityError("invalid_arguments", "Give items to add, check or uncheck")
+    if set(check) & set(uncheck):
+        raise CapabilityError("invalid_arguments", "An item cannot be both checked and unchecked")
+    queue = pending_lines(core)
+    if len(queue) >= MAX_PENDING:
+        raise CapabilityError("duet_lines_full", "Duet already has 200 pending list edits")
+    item = {
+        "id": f"dl_{uuid4().hex}",
+        "todo": todo["id"],
+        "title": todo["title"],
+        "add": add,
+        "check": check,
+        "uncheck": uncheck,
+        "from": client,
+        "created": now().isoformat(),
+    }
+    write(core, "lines.json", [*queue, item])
+    return {"status": "queued", **item, "delivered": LINES_DELIVERY}
 
 
 async def apps(core, _client, args):
@@ -607,6 +718,36 @@ def register(registry):
     )
     registry.add(
         Capability(
+            "duet_lines_pending",
+            "Read pending Duet list edits",
+            "Duet list items: pending additions and ticks. Use when Cortex delivers list edits to "
+            "Duet. Requires the Cortex client and duet:sync. Returns the full queue, oldest first.",
+            obj(),
+            SYNC_SCOPE,
+            lines_pending,
+            output_schema=record(lines=LINE_EDITS),
+            result_verbatim_fields=frozenset({"title", "add"}),
+            max_result_chars=500_000,
+            memory=None,
+        )
+    )
+    registry.add(
+        Capability(
+            "duet_lines_ack",
+            "Acknowledge delivered Duet list edits",
+            "Duet list items: acknowledge delivered list edits. Use when Duet has applied them. "
+            "Requires the Cortex client and duet:sync, with at most 200 list-edit queue IDs. "
+            "Returns the number removed.",
+            obj({"ids": rows(LINES_ID, MAX_PENDING)}, ("ids",)),
+            SYNC_SCOPE,
+            lines_ack,
+            output_schema=record(acked=COUNT),
+            tier="write",
+            memory=None,
+        )
+    )
+    registry.add(
+        Capability(
             "duet_projects",
             "List Duet projects",
             "Duet projects: names, IDs and open counts. Use when reading the owner's Duet projects "
@@ -628,10 +769,10 @@ def register(registry):
         Capability(
             "duet_todos",
             "List Duet to-dos",
-            "Duet to-dos: open items and lists. Use when reading the owner's Duet to-dos by "
-            "project, date, or text. Requires duet:read. Returns up to 200 matches, snapshot age "
-            "and pending additions. To-dos being completed are left out and listed by ID. "
-            "Pending moves are applied to matches and listed by to-do ID.",
+            "Duet to-dos and lists: open to-dos, and the items inside lists. Use when reading the "
+            "owner's Duet to-dos or a shopping list (when=lists) by project, date or text. "
+            "Requires duet:read. Returns up to 200 matches, snapshot age and pending edits. "
+            "To-dos being completed are left out and listed by ID. Pending moves are applied.",
             obj(
                 {
                     "project": REFERENCE,
@@ -652,8 +793,9 @@ def register(registry):
                 pending=PENDING,
                 completing=rows(UUID, MAX_PENDING),
                 moving=rows(UUID, MAX_PENDING),
+                pending_lines=LINE_EDITS,
             ),
-            result_verbatim_fields=frozenset({"title", "project_name"}),
+            result_verbatim_fields=frozenset({"title", "project_name", "quantity", "add"}),
             memory=None,
             audit_hash_fields=frozenset({"project", "query"}),
         )
@@ -662,10 +804,10 @@ def register(registry):
         Capability(
             "duet_add",
             "Queue a Duet to-do",
-            "Duet to-dos: add one item. Use when the owner asks for Duet or names a Duet project. "
-            "Requires duet:write, a title, optional when (inbox, today, later or YYYY-MM-DD), and "
-            "at most one of project (active) or new_project (creates a personal project if "
-            "missing). Returns the queued item, imported when Duet next opens on the phone.",
+            "Duet to-dos: add one to-do. Use when the owner asks for Duet or names a Duet project. "
+            "For items inside a list use duet_list_edit. Requires duet:write, a title, optional "
+            "when (inbox, today, later or YYYY-MM-DD), and at most one of project (active) or "
+            "new_project (creates a personal project if missing). Returns the queued to-do.",
             obj(
                 {
                     "title": REFERENCE,
@@ -693,7 +835,7 @@ def register(registry):
             "Queue a Duet to-do completion",
             "Duet to-dos: mark one item done. Use when the owner asks to complete an open Duet "
             "to-do. Requires duet:write and a to-do ID from the current mirror. Returns the "
-            "completion request queued for the next time Duet opens on the phone.",
+            "completion request queued for Duet on the Mac or phone.",
             obj({"id": REFERENCE}, ("id",)),
             "duet:write",
             complete,
@@ -723,6 +865,34 @@ def register(registry):
             memory_optout="Private Duet text is not a shared-memory subject.",
             audit_hash_fields=PRIVATE_TODO_FIELDS | {"id"},
             result_verbatim_fields=frozenset({"title"}),
+        )
+    )
+    registry.add(
+        Capability(
+            "duet_list_edit",
+            "Queue edits to a Duet list",
+            "Duet list items: add, tick or untick items in a list such as groceries. Use when the "
+            "owner wants something on, or ticked off, a Duet list. Requires duet:write, a list "
+            "name or ID, and up to 100 items each to add ('Lemons' or 'Cranberries, 2 bags'), "
+            "check or uncheck (name or ID). Returns the edit queued for Duet on the Mac.",
+            obj(
+                {
+                    "list": REFERENCE,
+                    "add": LINE_TEXTS,
+                    "check": LINE_TEXTS,
+                    "uncheck": LINE_TEXTS,
+                },
+                ("list",),
+            ),
+            "duet:write",
+            list_edit,
+            output_schema=record(**LINES_PROPERTIES, delivered={"type": "string"}),
+            tier="write",
+            idempotent=False,
+            memory=None,
+            memory_optout="Private Duet text is not a shared-memory subject.",
+            audit_hash_fields=PRIVATE_TODO_FIELDS | {"list", "add", "check", "uncheck"},
+            result_verbatim_fields=frozenset({"title", "add"}),
         )
     )
     registry.add(

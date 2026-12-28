@@ -459,6 +459,8 @@ async def test_policy_example_cortex_tool_allowlist(core, config):
         "duet_done_pending",
         "duet_inbox_ack",
         "duet_inbox_pending",
+        "duet_lines_ack",
+        "duet_lines_pending",
         "duet_mirror_put",
         "duet_moves_ack",
         "duet_moves_pending",

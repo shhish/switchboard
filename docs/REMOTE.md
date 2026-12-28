@@ -21,6 +21,7 @@ Nothing in Switchboard starts, installs or edits cloudflared.
    the owner's Server identity needs `board:read` and `board:answer`. This
    feature does not grant those permissions. Leave the card unset for CLI only.
    A finished card works too: a sign-in reopens it for the question, then closes it again.
+   A question nobody answers closes itself once its sign-in expires.
 4. Arrange the tunnel ingress yourself: your chosen HTTPS hostname forwards
    to **`http://127.0.0.1:18801`**, preserving the original Host exactly. Do not
    configure a Host override or forward this hostname to port 18800. Ensure

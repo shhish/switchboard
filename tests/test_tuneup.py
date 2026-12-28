@@ -272,7 +272,8 @@ async def test_services_topic_moves_on_a_status_change_not_on_latency(core, monk
     assert core.changes.versions["services"] == before + 1
 
 
-def test_finished_audit_days_are_compressed_oldest_first(core):
+def test_finished_audit_days_are_compressed_oldest_first(config, fake_backends):
+    core = Core(config)  # Not started: its housekeeping thread compresses these files too.
     folder = core.config.log_dir
     for day in ("2026-11-01", "2026-11-02", "2026-12-23"):
         path = folder / f"audit-{day}.jsonl"

@@ -25,7 +25,14 @@ PROJECT_ID = "ff000000-0000-4000-8000-000000000001"
 ARCHIVED_ID = "ff000000-0000-4000-8000-000000000002"
 NOW = datetime(2026, 12, 14, 2, tzinfo=UTC)
 GENERATED = "2026-12-13T18:00:00Z"
-AGENT_TOOLS = {"duet_projects", "duet_todos", "duet_add", "duet_complete", "duet_move"}
+AGENT_TOOLS = {
+    "duet_projects",
+    "duet_todos",
+    "duet_add",
+    "duet_complete",
+    "duet_move",
+    "duet_list_edit",
+}
 CORTEX_TOOLS = {
     "duet_mirror_put",
     "duet_inbox_pending",
@@ -34,6 +41,8 @@ CORTEX_TOOLS = {
     "duet_done_ack",
     "duet_moves_pending",
     "duet_moves_ack",
+    "duet_lines_pending",
+    "duet_lines_ack",
     "duet_apps",
 }
 
@@ -97,6 +106,17 @@ def snapshot(*todos, **changes):
         "todos": list(todos),
         **changes,
     }
+
+
+def line(n, title, done=False, quantity=""):
+    return {"id": str(UUID(int=1000 + n)), "title": title, "quantity": quantity, "done": done}
+
+
+def shopping(*lines, **changes):
+    still_open = sum(not item["done"] for item in lines)
+    return todo(
+        **{"title": "Safeway", "list": True, "openLines": still_open, "lines": [*lines], **changes}
+    )
 
 
 async def put(core, data):
@@ -279,7 +299,7 @@ async def test_add_dedupe_pending_cap_and_ack(duet_core):
     assert first["from"] == "codex" and first["when"] == "2026-12-13"
     assert first["title"] == title and first["note"] == note
     assert first["projectName"] == "Example  App" and first["project"] == PROJECT_ID
-    assert first["delivered"] == "when Duet next opens on the owner's phone"
+    assert first["delivered"] == duet.DELIVERY
     assert first["outcome"] == "accepted" and not first["duplicate"]
     assert (
         duplicate["id"] == first["id"] and duplicate["duplicate"] and duplicate["from"] == "codex"
@@ -544,7 +564,7 @@ async def test_move_overlay_and_ack_round_trip(duet_core):
     assert re.fullmatch(r"dm_[0-9a-f]{32}", item["id"])
     assert {key: result[key] for key in item} == item
     assert result["status"] == "queued" and result["outcome"] == "accepted"
-    assert not result["duplicate"] and result["delivered"] == duet.MOVE_DELIVERY
+    assert not result["duplicate"] and result["delivered"] == duet.DELIVERY
     assert await read_queue() == [item]
     path = duet_core.config.state_dir / "duet" / "moves.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
@@ -563,6 +583,7 @@ async def test_move_overlay_and_ack_round_trip(duet_core):
             "day": day,
             "deadline": day,
             "when": "upcoming",
+            "lines": None,
             "project_name": "Example  App",
         }
     ]
@@ -578,7 +599,7 @@ async def test_move_overlay_and_ack_round_trip(duet_core):
     assert await read_queue() == []
     original = await listed("today")
     assert original["moving"] == []
-    assert original["todos"] == [{**mirrored, "project_name": "Example  App"}]
+    assert original["todos"] == [{**mirrored, "lines": None, "project_name": "Example  App"}]
     audit = json.dumps(duet_core.audit.tail())
     assert title not in audit and mirrored["id"].lower() not in audit
     assert title not in (duet_core.config.log_dir / "audit.jsonl").read_text()
@@ -621,7 +642,9 @@ async def test_move_duplicate_replaces_day(duet_core, monkeypatch):
     assert queue == [{key: duplicate[key] for key in duet.MOVE_PROPERTIES}]
     assert queue[0]["from"] == "codex"
     listed = await duet_core.call("codex", "duet_todos", {})
-    assert listed["todos"] == [{**mirrored, "day": day, "project_name": "Example  App"}]
+    assert listed["todos"] == [
+        {**mirrored, "day": day, "lines": None, "project_name": "Example  App"}
+    ]
     assert listed["moving"] == [mirrored["id"]]
 
 
@@ -654,6 +677,108 @@ async def test_move_cap_allows_duplicate_and_ack_frees_slot(duet_core):
     assert (await move(duet.MAX_PENDING))["status"] == "queued"
     queue = (await duet_core.call("cortex", "duet_moves_pending", {}))["moves"]
     assert len(queue) == duet.MAX_PENDING
+
+
+async def test_list_lines_are_read_and_searched(duet_core):
+    groceries = shopping(line(1, "Oat  milk", quantity="2"), line(2, "Eggs", done=True))
+    assert (await put(duet_core, snapshot(groceries, todo(2))))["stored"]
+    result = await duet_core.call("claude", "duet_todos", {"when": "lists"})
+    validate(result, duet_core.registry.capabilities["duet_todos"].advertised_output_schema())
+    assert [item["lines"] for item in result["todos"]] == [groceries["lines"]]
+    found = await duet_core.call("claude", "duet_todos", {"query": "oat  MILK"})
+    assert [item["title"] for item in found["todos"]] == ["Safeway"]
+    plain = await duet_core.call("claude", "duet_todos", {"query": "review"})
+    assert [item["lines"] for item in plain["todos"]] == [None]
+
+
+async def test_an_older_duet_keeps_known_lines_until_the_count_changes(duet_core):
+    groceries = shopping(line(1, "Milk"), line(2, "Eggs", done=True))
+    older = {key: value for key, value in groceries.items() if key != "lines"}
+
+    async def lines():
+        return (await duet_core.call("claude", "duet_todos", {"when": "lists"}))["todos"][0][
+            "lines"
+        ]
+
+    assert (await put(duet_core, snapshot(groceries)))["stored"]
+    assert (await put(duet_core, snapshot(older)))["stored"]
+    assert await lines() == groceries["lines"]
+    assert (await put(duet_core, snapshot({**older, "openLines": 2})))["stored"]
+    assert await lines() is None
+
+
+async def test_list_edit_queue_and_ack(duet_core):
+    groceries = shopping(line(1, "Milk"), line(2, "Eggs", done=True))
+    assert (await put(duet_core, snapshot(groceries, todo(2))))["stored"]
+    result = await duet_core.call(
+        "claude",
+        "duet_list_edit",
+        {
+            "list": "safeway",
+            "add": [" Cranberries, 2 bags ", "Private  thing"],
+            "check": ["MILK", groceries["lines"][0]["id"]],
+            "uncheck": ["eggs"],
+        },
+    )
+    assert result["status"] == "queued" and result["delivered"] == duet.LINES_DELIVERY
+    item = {key: result[key] for key in duet.LINES_PROPERTIES}
+    assert item["todo"] == groceries["id"] and item["from"] == "claude"
+    assert item["add"] == ["Cranberries, 2 bags", "Private  thing"]
+    assert item["check"] == [groceries["lines"][0]["id"]]
+    assert item["uncheck"] == [groceries["lines"][1]["id"]]
+    assert (await duet_core.call("cortex", "duet_lines_pending", {}))["lines"] == [item]
+    listed = await duet_core.call("claude", "duet_todos", {"when": "lists"})
+    assert listed["pending_lines"] == [item]
+    # Older Duet builds read the inbox as to-dos, so list edits must never land there.
+    assert (await duet_core.call("cortex", "duet_inbox_pending", {}))["todos"] == []
+    refused = await duet_core.call("cortex", "duet_moves_ack", {"ids": [item["id"]]})
+    assert refused["error"]["code"] == "invalid_arguments"
+    acked = await duet_core.call("cortex", "duet_lines_ack", {"ids": [item["id"]]})
+    assert acked["acked"] == 1
+    assert (await duet_core.call("cortex", "duet_lines_pending", {}))["lines"] == []
+    assert "Private  thing" not in json.dumps(duet_core.audit.tail())
+    assert "Private  thing" not in (duet_core.config.log_dir / "audit.jsonl").read_text()
+
+
+@pytest.mark.parametrize(
+    "arguments,code",
+    [
+        ({"list": "Costco", "add": ["Milk"]}, "not_found"),
+        ({"list": "Review  changes", "add": ["Milk"]}, "not_found"),
+        ({"list": "Twice", "add": ["Milk"]}, "invalid_arguments"),
+        ({"list": "Safeway"}, "invalid_arguments"),
+        ({"list": "Safeway", "add": [" "]}, "invalid_arguments"),
+        ({"list": "Safeway", "add": ["x"] * 101}, "invalid_arguments"),
+        ({"list": "Safeway", "check": ["Bread"]}, "not_found"),
+        ({"list": "Safeway", "check": ["Eggs"]}, "invalid_arguments"),
+        ({"list": "Safeway", "check": ["Milk"], "uncheck": ["Milk"]}, "invalid_arguments"),
+        ({"list": "Unread", "check": ["Milk"]}, "unavailable"),
+    ],
+)
+async def test_list_edit_refusals_change_nothing(duet_core, arguments, code):
+    unread = {key: v for key, v in shopping(id=todo(5)["id"], title="Unread").items()}
+    del unread["lines"]
+    data = snapshot(
+        shopping(line(1, "Milk"), line(2, "Eggs"), line(3, "Eggs")),
+        todo(2),
+        shopping(id=todo(3)["id"], title="Twice"),
+        shopping(id=todo(4)["id"], title="twice"),
+        unread,
+    )
+    assert (await put(duet_core, data))["stored"]
+    result = await duet_core.call("claude", "duet_list_edit", arguments)
+    assert result["error"]["code"] == code
+    assert (await duet_core.call("cortex", "duet_lines_pending", {}))["lines"] == []
+
+
+async def test_list_edit_cap(duet_core):
+    assert (await put(duet_core, snapshot(shopping())))["stored"]
+    edit = {"list": "Safeway", "add": ["Milk"]}
+    first = await duet_core.call("claude", "duet_list_edit", edit)
+    item = {key: first[key] for key in duet.LINES_PROPERTIES}
+    duet.write(duet_core, "lines.json", [item] * duet.MAX_PENDING)
+    full = await duet_core.call("claude", "duet_list_edit", edit)
+    assert full["error"]["code"] == "duet_lines_full"
 
 
 @pytest.fixture
