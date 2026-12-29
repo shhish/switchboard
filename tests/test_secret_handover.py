@@ -116,6 +116,8 @@ def keychain(tmp_path, monkeypatch):
     )
     script.chmod(0o700)
     monkeypatch.setattr(handover, "SECURITY", str(script))
+    # The fake starts a Python each time, which took over 15 s on a busy Mac.
+    monkeypatch.setattr(handover, "TIMEOUT_S", 60)
 
     class Keychain:
         def items(self):

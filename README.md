@@ -223,7 +223,7 @@ They also share what they know. If I explain once what I mean by "the bedroom li
 - **One board** in Gitea for your ideas and the agents' work. Each card has a one-line summary, a checklist and links to pull requests, designs and builds. A merged pull request closes its card.
 - **Questions for you:** yes/no, choice, text, form or plan, with pictures and evidence. The agent can wait for the answer or read it in its next session.
 - **Handing over a key:** your answer goes straight into an allowlisted Keychain item or 0600 file. The board, the log and the agent only ever see "provided".
-- **Sessions that know about each other:** Claude Code and Codex announce what they're doing, claim files, worktrees and cards, and leave each other messages. `ops_capacity` says whether the Mac has room for another build.
+- **Sessions that know about each other:** Claude Code and Codex announce what they're doing, claim files, worktrees and cards, and leave each other messages. When a usage limit or a restart cuts several off mid-work, saying "continue" in one wakes the rest. `ops_capacity` says whether the Mac has room for another build.
 - **Gitea:** pull requests, CI logs with secrets removed, and local checkout status. Landing a pull request rebases, waits for CI, retries flaky runs and merges the exact commit CI checked. A failed landing names the checks and steps that failed. `sb wait land`, `ci`, `job` or `ask` blocks until the end, so an agent runs one background command instead of polling. See [switchboard-git](skills/switchboard-git/SKILL.md).
 </details>
 

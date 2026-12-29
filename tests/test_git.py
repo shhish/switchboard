@@ -131,6 +131,8 @@ async def git_api(core, config):
         if request.method == "POST":
             if suffix == "/pulls":
                 assert set(payload) == {"head", "base", "title", "body"}
+                if status := state.get("create_status"):
+                    return web.Response(status=status)
                 return web.json_response(state["pr"], status=201)
             if suffix == "/issues/1/comments":
                 assert set(payload) == {"body"}
@@ -936,6 +938,19 @@ async def test_pr_comment_does_not_comment_on_an_issue(git_api):
     assert result["error"]["code"] == "not_found" and not writes(git_api)
 
 
+async def test_creating_a_pr_twice_returns_the_open_one(git_api):
+    state = git_api[1]
+    args = {"repo": "project", "head": state["prs"][0]["head"]["ref"], "title": "Again"}
+    assert (await call(git_api, "pr_create", **args))["existing"] is False
+    state["create_status"] = 409
+    found = await call(git_api, "pr_create", **args)
+    assert found["existing"] is True and found["pr"]["number"] == 1
+    other = await call(git_api, "pr_create", **{**args, "head": "other"})
+    assert other["error"]["code"] == "backend_error"
+    state["create_status"] = 422
+    assert (await call(git_api, "pr_create", **args))["error"]["code"] == "backend_error"
+
+
 async def test_merge_receipt_is_verified_before_reporting_done(git_api):
     git_api[1]["overrides"]["/repos/example/project/pulls/1"] = pull()
     result = await call(git_api, "pr_merge", repo="project", number=1)
@@ -1724,6 +1739,16 @@ async def test_ci_runs_filters_by_event(git_api):
     result = await call(git_api, "ci_runs", repo="project", event="schedule")
     assert [r["id"] for r in result["runs"]] == [11]
     assert any(c["query"].get("event") == "schedule" for c in calls)
+
+
+async def test_ci_runs_finds_a_pr_branch_that_gitea_left_blank(git_api):
+    _, state, calls = git_api
+    state["runs"] = [{**run(), "event": "pull_request", "head_branch": ""}]
+    result = await call(git_api, "ci_runs", repo="project", branch="feature")
+    assert [r["id"] for r in result["runs"]] == [10]
+    asked = [c["query"] for c in calls if c["path"].endswith("/actions/runs")]
+    assert asked[0]["branch"] == "feature"
+    assert asked[1]["head_sha"] == A and "branch" not in asked[1]
 
 
 @pytest.mark.parametrize(

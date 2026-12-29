@@ -15,6 +15,8 @@ from .secretscan import looks_secret
 
 SESSION_CHARS = r"[A-Za-z0-9._:-]{1,128}"
 SESSION_PATTERN = rf"^{SESSION_CHARS}(?![\s\S])"
+APP_SESSION_PATTERN = r"^local_[A-Za-z0-9-]{1,64}(?![\s\S])"
+CUT_OFF = ("usage_limit", "process_ended")
 STATES = ("working", "waiting", "idle", "ended")
 CLAIM_KINDS = ("path", "worktree", "service", "card")
 PATH_KINDS = {"path", "worktree"}
@@ -22,6 +24,10 @@ PIDLESS_TTL = 30 * 60
 HEARTBEAT_TTL = 12 * 60 * 60
 RETENTION = 7 * 24 * 60 * 60
 SEND_LIMIT = 30
+# A woken session reports back within seconds; after this it is offered to someone else.
+WAKE_RETRY = 10 * 60
+WAKE_OFFERS = 3
+WAKE_LIMIT = 8
 HOUR = 60 * 60
 LIST_LIMIT = 50
 RESULT_BUDGET = 475_000
@@ -101,11 +107,18 @@ def migrate(db):
             message_id INTEGER NOT NULL, agent_id TEXT NOT NULL,
             PRIMARY KEY(message_id, agent_id)
         );
+        CREATE TABLE IF NOT EXISTS agent_cutoffs (
+            agent_id TEXT PRIMARY KEY, reason TEXT NOT NULL, at REAL NOT NULL,
+            offered REAL, offers INTEGER NOT NULL DEFAULT 0
+        );
     """)
+    if "app_session" not in {row["name"] for row in db.execute("PRAGMA table_info(agents)")}:
+        db.execute("ALTER TABLE agents ADD COLUMN app_session TEXT")
 
 
 def agent_id(client, args):
-    return f"{client}:{args['session']}"
+    # Agents also pass the agent ID that agents_hello returned.
+    return f"{client}:{args['session'].removeprefix(client + ':')}"
 
 
 def sanitize_text(value, limit):
@@ -150,7 +163,7 @@ def overlaps(kind, target, claim):
     return kind == claim["kind"] and target == other
 
 
-def address(value):
+def address(value, live):
     value = sanitize_text(value, 256)
     if value == "all":
         return value
@@ -158,6 +171,13 @@ def address(value):
     pattern = {"agent": AGENT_ADDRESS, "card": CARD, "repo": REPO}.get(kind)
     if pattern and pattern.fullmatch(name):
         return value
+    # A bare agent ID or session ID is clear when exactly one live agent has it.
+    name = value.removeprefix("agent:")
+    matches = [
+        row["agent_id"] for row in live.values() if name in (row["agent_id"], row["session"])
+    ]
+    if len(matches) == 1:
+        return f"agent:{matches[0]}"
     raise CapabilityError("invalid_arguments", "Use agent:<id>, card:<repo#n>, repo:<name> or all")
 
 
@@ -198,7 +218,7 @@ class Agents:
             if self.is_live(row, now):
                 live[row["agent_id"]] = dict(row)
             else:
-                self.end(row["agent_id"], now)
+                self.end(row, now, cut_off=self.process_gone(row))
         cutoff = now - RETENTION
         self.db.execute(
             "DELETE FROM agent_message_reads WHERE message_id IN "
@@ -207,7 +227,19 @@ class Agents:
         )
         self.db.execute("DELETE FROM agent_messages WHERE created <= ?", (cutoff,))
         self.db.execute("DELETE FROM agents WHERE ended_at <= ?", (cutoff,))
+        self.db.execute(
+            "DELETE FROM agent_cutoffs WHERE at <= ? "
+            "OR agent_id NOT IN (SELECT agent_id FROM agents)",
+            (cutoff,),
+        )
         return live
+
+    def process_gone(self, row):
+        return (
+            row["pid"] is not None
+            and row["pid_start"] is not None
+            and self.get_process_start(row["pid"]) != row["pid_start"]
+        )
 
     def is_live(self, row, now):
         age = now - row["last_seen"]
@@ -223,13 +255,67 @@ class Agents:
         with self.snapshot():
             pass
 
-    def end(self, ident, now):
+    def end(self, row, now, *, cut_off=False):
+        ident = row["agent_id"]
+        # Only a session the desktop app can reopen is worth waking.
+        if cut_off and row["app_session"] and row["state"] in ("working", "waiting"):
+            self.mark_cut_off(ident, "process_ended", now)
         self.db.execute(
             "UPDATE agents SET state='ended', since=?, ended_at=? "
             "WHERE agent_id=? AND ended_at IS NULL",
             (now, now, ident),
         )
         self.db.execute("DELETE FROM agent_claims WHERE agent_id=?", (ident,))
+
+    def mark_cut_off(self, ident, reason, now):
+        self.db.execute(
+            "INSERT OR REPLACE INTO agent_cutoffs(agent_id, reason, at) VALUES (?, ?, ?)",
+            (ident, reason, now),
+        )
+        if reason == "usage_limit":
+            # The limit is still on, so an earlier offer could not have worked.
+            self.db.execute(
+                "UPDATE agent_cutoffs SET offered=NULL, offers=0 WHERE reason=?", (reason,)
+            )
+
+    def app_session(self, args, previous, pid, live):
+        """The desktop app's address for this session.
+
+        A helper started inside a session inherits its environment, address included, so an
+        address stays with the live process that already has it.
+        """
+        value = args.get("app_session", previous.get("app_session"))
+        holders = (other for other in live.values() if other["app_session"] == value)
+        if value is None or any(other["pid"] != pid for other in holders):
+            return None
+        return value
+
+    def resumed(self, ident, app_session):
+        """This session is at work again, under this ID or an earlier one."""
+        self.db.execute(
+            "DELETE FROM agent_cutoffs WHERE agent_id=? OR agent_id IN "
+            "(SELECT agent_id FROM agents WHERE app_session=?)",
+            (ident, app_session),
+        )
+
+    def hand_out(self, now):
+        """Cut-off sessions for one caller to wake, then nobody else for a while."""
+        rows = [
+            dict(row)
+            for row in self.db.execute(
+                "SELECT c.agent_id, a.app_session, c.reason, c.at, a.repo, a.card, a.doing "
+                "FROM agent_cutoffs AS c JOIN agents AS a ON a.agent_id=c.agent_id "
+                "WHERE a.app_session IS NOT NULL AND c.offers < ? "
+                "AND (c.offered IS NULL OR c.offered <= ?) "
+                "ORDER BY c.at DESC, c.agent_id LIMIT ?",
+                (WAKE_OFFERS, now - WAKE_RETRY, WAKE_LIMIT),
+            )
+        ]
+        self.db.executemany(
+            "UPDATE agent_cutoffs SET offered=?, offers=offers+1 WHERE agent_id=?",
+            ((now, row["agent_id"]) for row in rows),
+        )
+        return rows
 
     def hello(self, client, args):
         ident = agent_id(client, args)
@@ -258,9 +344,10 @@ class Agents:
                 **row,
                 "agent_id": ident,
                 "kind": client,
-                "session": args["session"],
+                "session": ident.partition(":")[2],
                 "pid": pid,
                 "pid_start": pid_start,
+                "app_session": self.app_session(args, previous, pid, live),
                 "state": state,
                 "since": since,
                 "last_seen": now,
@@ -274,6 +361,14 @@ class Agents:
                 f"ON CONFLICT(agent_id) DO UPDATE SET {updates}",
                 record,
             )
+            cut_off = []
+            if "stopped" in args:
+                self.mark_cut_off(ident, args["stopped"], now)
+            elif args.get("state") == "working":
+                self.resumed(ident, record["app_session"])
+                # Only a session the app started can message the others.
+                if "app_session" in args and record["app_session"]:
+                    cut_off = self.hand_out(now)
             others = [{key: other[key] for key in PREVIEW_FIELDS} for other in live.values()]
             conflicts = [
                 other["agent_id"]
@@ -295,12 +390,14 @@ class Agents:
                 "conflicts": conflicts[:LIST_LIMIT],
                 "summary": dict(summary),
                 "unread": self.unread(record),
+                "cut_off": cut_off,
                 "truncated": len(others) > 12 or len(conflicts) > LIST_LIMIT,
             }
 
     def bye(self, client, args):
-        with self.snapshot() as (now, _):
-            self.end(agent_id(client, args), now)
+        with self.snapshot() as (now, live):
+            if row := live.get(agent_id(client, args)):
+                self.end(row, now, cut_off=args.get("cut_off", False))
         return {"status": "done"}
 
     def list(self, args):
@@ -415,12 +512,12 @@ class Agents:
 
     def send(self, client, args):
         ident = agent_id(client, args)
-        recipient = address(args["to"])
         text = prose(args["text"], 2000)
         if not text:
             raise CapabilityError("invalid_arguments", "Message text is required")
         with self.snapshot() as (now, live):
             self.require_live(live, ident)
+            recipient = address(args["to"], live)
             sent = self.db.execute(
                 "SELECT COUNT(*) FROM agent_messages WHERE from_agent=? AND created>?",
                 (ident, now - HOUR),

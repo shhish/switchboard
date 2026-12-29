@@ -176,7 +176,6 @@ def test_scope_syntax_stays_closed(config, scope):
         [],
         {},
         {"results": "bad", "truncated": False},
-        {"results": [{**ROW, "snippet": "x" * 241}], "truncated": False},
         {"results": [{**ROW, "id": "bad"}], "truncated": False},
         {"results": [ROW], "truncated": "false"},
     ],
@@ -198,11 +197,18 @@ async def test_get_bounds_projection_id_and_search_limit(core, apple_helper):
     result = await core.call("codex", "notes_apple_get", {"id": ROW["id"]})
     assert len(result["body"]) == 20000 and result["truncated"]
     assert "attachments" not in result
-    for extra in [{"id": "x-coredata://other"}, {"body": "a" * 20001}]:
-        state["apple_notes.get"] = {**NOTE, **extra}
-        assert (await core.call("codex", "notes_apple_get", {"id": ROW["id"]}))["error"][
-            "code"
-        ] == "backend_invalid"
+    # AppleScript counts this emoji as one character; Python counts seven code points.
+    family = "\U0001f468\u200d\U0001f469\u200d\U0001f467\u200d\U0001f466"
+    state["apple_notes.get"] = {**NOTE, "body": "a" * 19999 + family, "truncated": False}
+    result = await core.call("codex", "notes_apple_get", {"id": ROW["id"]})
+    assert len(result["body"]) == 20000 and result["truncated"]
+    state["apple_notes.search"]["results"] = [{**ROW, "snippet": "a" * 239 + family}]
+    result = await core.call("codex", "notes_apple_search", {"query": "a"})
+    assert len(result["results"][0]["snippet"]) == 240
+    state["apple_notes.get"] = {**NOTE, "id": "x-coredata://other"}
+    assert (await core.call("codex", "notes_apple_get", {"id": ROW["id"]}))["error"][
+        "code"
+    ] == "backend_invalid"
     state["apple_notes.search"]["results"] = [ROW, ROW]
     assert (await core.call("codex", "notes_apple_search", {"query": "a", "limit": 1}))["error"][
         "code"

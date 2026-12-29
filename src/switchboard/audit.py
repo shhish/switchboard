@@ -500,7 +500,9 @@ class Audit:
             # One anchor per finished day: the last row's hash, to copy off-box later.
             day_end = int(datetime(today.year, today.month, today.day, tzinfo=UTC).timestamp())
             head = self.db.execute(
-                "SELECT seq, entry_hash FROM audit_log WHERE ts_ms<? ORDER BY seq DESC LIMIT 1",
+                # By time first: ordering by seq sorts millions of rows, 2 s on the event loop.
+                "SELECT seq, entry_hash FROM audit_log WHERE ts_ms<? "
+                "ORDER BY ts_ms DESC, seq DESC LIMIT 1",
                 (day_end * 1000,),
             ).fetchone()
             if head:
@@ -511,7 +513,9 @@ class Audit:
                 )
             cutoff_ms = int((now - RETENTION_DAYS * 86400) * 1000)
             cut = self.db.execute(
-                "SELECT seq, entry_hash FROM audit_log WHERE ts_ms<? ORDER BY seq DESC LIMIT 1",
+                # By time first: ordering by seq sorts millions of rows, 2 s on the event loop.
+                "SELECT seq, entry_hash FROM audit_log WHERE ts_ms<? "
+                "ORDER BY ts_ms DESC, seq DESC LIMIT 1",
                 (cutoff_ms,),
             ).fetchone()
             if cut:

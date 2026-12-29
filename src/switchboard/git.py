@@ -506,6 +506,10 @@ class Git:
             key: args[key] for key in ("branch", "status", "event", "head_sha") if key in args
         }
         rows, truncated = await self.runs(repo, params, cap=limit + 1)
+        if not rows and "branch" in params and "head_sha" not in params:
+            # Gitea leaves the branch empty on pull request runs, so ask by commit.
+            params["head_sha"] = await self.branch_sha(repo, params.pop("branch"))
+            rows, truncated = await self.runs(repo, params, cap=limit + 1)
 
         async def one(data):
             run = self.run_row(data)
@@ -691,16 +695,27 @@ class Git:
         base = args.get("base") or mapping(await self.info(repo)).get("default_branch")
         if not isinstance(base, str) or not base:
             invalid()
-        data = await self.api.request(
-            self.path(repo) + "/pulls",
-            payload={
-                "head": args["head"],
-                "base": base,
-                "title": args["title"],
-                "body": args.get("body", ""),
-            },
-        )
-        return {"status": "done", "pr": self.pr_row(repo, data)}
+        path = self.path(repo) + "/pulls"
+        try:
+            data = await self.api.request(
+                path,
+                payload={
+                    "head": args["head"],
+                    "base": base,
+                    "title": args["title"],
+                    "body": args.get("body", ""),
+                },
+            )
+        except CapabilityError as exc:
+            # A slow Gitea often opened it before we stopped waiting; 409 says it exists.
+            if exc.code != "backend_down" and getattr(exc, "status", None) != 409:
+                raise
+            for data in await self.api.page(path, {"state": "open", "limit": PAGE_SIZE}):
+                row = self.pr_row(repo, data)
+                if (row["head"], row["base"]) == (args["head"], base):
+                    return {"status": "done", "pr": row, "existing": True}
+            raise
+        return {"status": "done", "pr": self.pr_row(repo, data), "existing": False}
 
     async def pr_comment(self, args):
         repo = self.repo(args["repo"])

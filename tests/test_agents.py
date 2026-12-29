@@ -146,6 +146,72 @@ async def test_liveness_sweeps_claims_and_retains_ended(core, coordination, cloc
     assert not (await call("list", include_ended=True))["agents"]
 
 
+async def test_cut_off_sessions_are_handed_to_one_working_app_session(core, coordination, clock):
+    procs = {n: n for n in range(10, 20)}
+    core.agents.get_process_start = procs.get
+
+    async def hello(session, **args):
+        return await coordination("hello", client="claude", session=session, **args)
+
+    async def prompt(session):
+        result = await hello(session, state="working", app_session=f"local_{session}")
+        return {row["agent_id"].split(":")[1]: row["reason"] for row in result["cut_off"]}
+
+    for pid, name in enumerate(("limit", "killed", "closed", "idle", "ended", "back"), 10):
+        await hello(name, pid=pid, repo="app", doing="Ship it")
+        assert await prompt(name) == {}
+    await hello("limit", state="idle", stopped="usage_limit")
+    await hello("idle", state="idle")
+    del procs[11], procs[13]  # Both processes die; only one was at work.
+    await coordination("bye", client="claude", session="closed", cut_off=True)
+    await coordination("bye", client="claude", session="ended")
+
+    # A session the app did not start cannot message the others, so it gets no list.
+    assert not (await hello("terminal", state="working"))["cut_off"]
+    clock[0] += 60
+    found = await prompt("back")
+    assert found == {
+        "limit": "usage_limit",
+        "killed": "process_ended",
+        "closed": "process_ended",
+    }
+    assert await prompt("back") == {}  # One list, one caller.
+    await hello("killed", pid=17)
+    assert await prompt("killed") == {}
+    clock[0] += agents.WAKE_RETRY
+    assert set(await prompt("back")) == {"limit", "closed"}
+    clock[0] += agents.WAKE_RETRY
+    assert set(await prompt("back")) == {"limit", "closed"}
+    clock[0] += agents.WAKE_RETRY
+    assert await prompt("back") == {}  # Nobody answered three times.
+    await hello("killed", state="idle", stopped="usage_limit")
+    # The limit was still on, so the earlier offers for it do not count.
+    assert set(await prompt("back")) == {"limit", "killed"}
+    clock[0] += agents.RETENTION
+    core.agents.maintain()
+    assert not core.agents.db.execute("SELECT * FROM agent_cutoffs").fetchall()
+
+
+async def test_an_app_address_belongs_to_one_process(core, coordination):
+    procs = {1: 1, 2: 2}
+    core.agents.get_process_start = procs.get
+
+    async def hello(session, **args):
+        await coordination("hello", client="claude", session=session, **args)
+        rows = (await coordination("list", client="claude"))["agents"]
+        return {row["session"]: row["app_session"] for row in rows}
+
+    await hello("app", pid=1)
+    assert (await hello("app", state="working", app_session="local_a"))["app"] == "local_a"
+    # A helper started inside that session inherits its environment, not its address.
+    await hello("helper", pid=2)
+    seen = await hello("helper", state="working", app_session="local_a")
+    assert seen == {"app": "local_a", "helper": None}
+    # The same process after /clear is the same app session.
+    await hello("cleared", pid=1)
+    assert (await hello("cleared", state="working", app_session="local_a"))["cleared"] == "local_a"
+
+
 async def test_path_claims_both_directions_symlinks_and_release(
     coordination, monkeypatch, tmp_path
 ):
@@ -249,6 +315,21 @@ async def test_messaging_delivery_uses_current_address_and_per_recipient_markers
     assert (await call("send", session="sender", to="bogus:x", text="hi"))["error"]["code"] == (
         "invalid_arguments"
     )
+
+
+async def test_agent_ids_are_accepted_where_sessions_are(core, coordination):
+    await coordination("hello", client="claude", session="abc")
+    await coordination("hello", session="def")
+    for to in ("claude:abc", "agent:abc", "abc", "agent:claude:abc"):
+        # The sender may also give the ID that agents_hello returned.
+        sent = await coordination("send", session="codex:def", to=to, text="Hi")
+        assert sent["reaches"] == 1
+    inbox = await coordination("inbox", client="claude", session="claude:abc")
+    assert {row["to"] for row in inbox["messages"]} == {"agent:claude:abc"}
+    refused = await core.call("codex", "agents_send", {"session": "def", "to": "abd", "text": "Hi"})
+    assert refused["error"]["code"] == "invalid_arguments"
+    # Another client's ID never becomes this client's identity.
+    assert (await coordination("hello", session="claude:abc"))["agent_id"] == "codex:claude:abc"
 
 
 async def test_message_rate_limit_retention_and_audit(core, coordination, clock):

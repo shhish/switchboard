@@ -1,10 +1,13 @@
 """Stop hook: an agent may not stop with a card it claimed this session left unupdated.
 
+When the turn is really over it also tells Switchboard how it ended (agent_presence.py).
+
 Claude Code and Codex both call this with {"transcript_path", "session_id", "stop_hook_active"}
-on stdin. It reads only this session's transcript: a card moved to In progress (board_move,
-over MCP or `sb call`) with no later board_comment, board_move or board_ask for that card gets
-one reminder per claim, as {"decision": "block", "reason": ...}. Anything unexpected exits 0
-silently, so a broken hook never traps a session. Runs on the system Python 3.9.
+on stdin. The reminder reads only this session's transcript: a card moved to In progress
+(board_move, over MCP or `sb call`) with no later board_comment, board_move or board_ask for
+that card gets one reminder per claim, as {"decision": "block", "reason": ...}. Anything
+unexpected exits 0 silently, so a broken hook never traps a session. Runs on the system
+Python 3.9.
 """
 
 import json
@@ -122,17 +125,13 @@ def scan(path, seen):
     return {**seen, "offset": offset, "order": order, "claimed": claimed, "updated": updated}
 
 
-def main():
-    try:
-        event = json.load(sys.stdin)
-    except ValueError:
-        return 0
-    if not isinstance(event, dict) or event.get("stop_hook_active"):
-        return 0
+def reminder(event):
+    if event.get("stop_hook_active"):
+        return None
     path = Path(str(event.get("transcript_path") or "")).expanduser()
     session = re.sub(r"[^A-Za-z0-9_-]", "", str(event.get("session_id") or ""))[:80]
     if not session or not path.is_file():
-        return 0
+        return None
     marker = STATE.expanduser() / f"{session}.json"
     try:
         seen = json.loads(marker.read_text())
@@ -152,9 +151,9 @@ def main():
     tmp.write_text(json.dumps(state))
     os.replace(tmp, marker)
     if not due:
-        return 0
+        return None
     cards = ", ".join(due)
-    reason = (
+    return (
         f"Before you stop: you moved {cards} to In progress in this session and haven't "
         "updated it since. Post one board_comment the owner can read without this transcript "
         "(done, blocked or needs you; what changed; the one next owner action, if any), then "
@@ -162,16 +161,30 @@ def main():
         "the owner must physically do. If you're mid-task waiting on the owner, a short progress "
         "comment is enough. This reminder shows once per claim."
     )
-    print(json.dumps({"decision": "block", "reason": reason}))
-    return 0
 
 
-def safe_main():
+def main():
     try:
-        return main()
+        event = json.load(sys.stdin)
+    except ValueError:
+        return
+    if not isinstance(event, dict):
+        return
+    try:
+        reason = reminder(event)
     except Exception:  # a broken hook must never trap a session
-        return 0
+        reason = None
+    if reason:  # the turn goes on, so its state has not changed
+        print(json.dumps({"decision": "block", "reason": reason}))
+        return
+    try:
+        from agent_presence import SB, report_stop
+
+        client = "codex" if "/.codex/" in str(event.get("transcript_path")) else "claude"
+        report_stop(event, client, os.environ.get("SWITCHBOARD_SB", SB))
+    except Exception:
+        pass  # presence is best effort
 
 
 if __name__ == "__main__":
-    sys.exit(safe_main())
+    main()

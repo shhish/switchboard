@@ -5,6 +5,28 @@ approval/job machinery and three adapters. Phase 3 media/Home writes are impleme
 and fake-backend tested. No real client registration, launchd installation,
 secret provisioning, tunnel switch or backend mutation is part of this build.
 
+## Wake what was cut off (2026-12-28)
+
+Measured over two months of agent transcripts and 7 days of the audit log.
+
+- [x] The Stop hook reports how a turn ended, so `agents_list` shows idle and waiting sessions
+  truthfully. Until now every session stayed "working" for good.
+- [x] Sessions cut off by a usage limit or by the app or Mac closing are handed once to the
+  next app session at work, which wakes them. Nothing runs on a timer and no permission
+  changes. The usage-limit wording was scored on 7,042 past turn endings: 54 of 55 found,
+  none wrong.
+- [x] `git_pr_create` returns the branch's open PR when Gitea answers late or says it exists.
+- [x] Apple Notes search no longer fails on emoji, which AppleScript and Python count
+  differently.
+- [x] `agents_send` accepts a bare agent or session ID.
+- [x] `git_ci_runs` finds a pull request's runs by its branch.
+- [x] A root step where `mdutil` could not find the disk is reported as failed, though it
+  exits 0.
+- [x] Hourly audit housekeeping finds its cut-off row through the time index: 2 s of blocked
+  service at 3 million rows is now instant.
+- [ ] Wake cut-off sessions with nobody at the keyboard. That needs a scheduled run in the
+  Claude app, which is the owner's choice.
+
 ## Lists for hosted chat (2026-12-28)
 
 - [x] `duet_todos` returns the items inside Duet lists, and `duet_list_edit` adds, ticks and

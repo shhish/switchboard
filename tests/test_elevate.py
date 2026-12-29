@@ -604,6 +604,22 @@ async def test_signature_validation_and_non_pair_self_answer(root_api):
     assert not [c for c in fake["calls"] if c["op"] == "run"]
 
 
+async def test_a_step_that_failed_with_exit_zero_is_reported_as_failed(root_api):
+    api, fake = root_api
+    argv = ["/usr/bin/mdutil", "-i", "off", "/", "/Volumes/Media"]
+    ask = (await request(api, steps=[argv]))["ask"]
+    action = (await answer(api, ask))["ask"]["action"]
+    output = "/:\n\tIndexing disabled.\nError: could not resolve path `/Volumes/Media'.\n"
+    fake["jobs"][action["job"]] = {"ok": True, "state": "done", "exit": 0, "output": output}
+    await api[0].root_actions.refresh(ask["id"])
+    final = stored(api, ask)
+    assert final["result"] == "failed" and final["exit"] == 0
+    assert "could not resolve path `/Volumes/Media'" in final["message"]
+    # The same words from any other command mean nothing.
+    assert elevate.hidden_failure([["/bin/echo"]], output) is None
+    assert elevate.hidden_failure([argv], "/:\n\tIndexing disabled.\n") is None
+
+
 async def test_restart_after_comment_reply_lost_deduplicates(root_api, monkeypatch):
     api, fake = root_api
     ask = (await request(api, recipe="privacy"))["ask"]

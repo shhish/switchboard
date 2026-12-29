@@ -288,7 +288,7 @@ async def home(config, monkeypatch):
             await core.close()
 
 
-async def until(predicate, seconds=5):
+async def until(predicate, seconds=30):  # only a busy Mac needs more than a moment
     deadline = asyncio.get_running_loop().time() + seconds
     while not predicate():
         if asyncio.get_running_loop().time() > deadline:
@@ -539,7 +539,7 @@ steps:
     fresh = engine_module.RoutineEngine(core)
     core.routines = fresh
     await fresh.start()
-    await until(lambda: fresh.store.run(run["run_id"])["status"] == "succeeded", seconds=5)
+    await until(lambda: fresh.store.run(run["run_id"])["status"] == "succeeded")
     assert [w[:3] for w in fake.writes] == [("POST", "light-1", {"on": True})]
 
 

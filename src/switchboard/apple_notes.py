@@ -32,6 +32,23 @@ NOTE = obj(
     },
     (*FIELDS, "created", "body", "truncated"),
 )
+
+
+def clip(row, schema):
+    """Cut text to its declared length.
+
+    The helper's script counts an emoji as one character and Python counts its code points,
+    so text it cut to 240 can arrive as 246.
+    """
+    for key, spec in schema["properties"].items():
+        value = row.get(key) if isinstance(row, dict) else None
+        if key in ("title", "folder", "account", "snippet", "body") and isinstance(value, str):
+            if len(value) > spec["maxLength"]:
+                row[key] = value[: spec["maxLength"]]
+                if key == "body":
+                    row["truncated"] = True
+
+
 METHODS = {"apple_notes.status", "apple_notes.search", "apple_notes.get"}
 
 
@@ -54,6 +71,8 @@ class AppleNotes(EventKit):
                 or len(data["results"]) > args.get("limit", 10)
             ):
                 raise ValueError
+            for row in data["results"] if method == "apple_notes.search" else [data]:
+                clip(row, SUMMARY if method == "apple_notes.search" else NOTE)
             result = project(data, SEARCH if method == "apple_notes.search" else NOTE)
             rows = result["results"] if method == "apple_notes.search" else [result]
             if any(not row["id"].startswith("x-coredata://") for row in rows):

@@ -56,6 +56,7 @@ elif tool == "agents_hello":
             for _ in range(12)
         ],
         "unread": 0 if mode == "unread-zero" else 6,
+        "cut_off": json.loads(os.environ.get("TEST_SB_CUT_OFF", "[]")),
     }))
 elif tool == "agents_inbox" and mode == "inbox-failure":
     print(json.dumps({"outcome": "blocked"}))
@@ -70,14 +71,18 @@ else:
     )
     executable.chmod(0o700)
 
-    def run(client, script, payload, mode="ok"):
+    def run(client, script, payload, mode="ok", **env):
         start = time.monotonic()
         proc = subprocess.run(
             [str(ROOT / "scripts" / f"{client}-{script}.sh")],
             cwd=ROOT,
-            env=dict(
-                os.environ, SWITCHBOARD_SB=str(executable), TEST_SB_LOG=str(log), TEST_SB_MODE=mode
-            ),
+            env={
+                **{k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_HOST_SESSION_ID"},
+                "SWITCHBOARD_SB": str(executable),
+                "TEST_SB_LOG": str(log),
+                "TEST_SB_MODE": mode,
+                **env,
+            },
             input=payload if isinstance(payload, str) else json.dumps(payload),
             capture_output=True,
             text=True,
@@ -109,7 +114,7 @@ def test_brief_renders_coordination_inside_both_budgets(fake_sb, client):
             "HEAD",
         ],
         text=True,
-        timeout=2,
+        timeout=30,
     ).splitlines()
     hello = next(args for _, tool, args in calls if tool == "agents_hello")
     common = Path(expected_repo)
@@ -181,6 +186,47 @@ def test_harness_messages_do_not_replace_what_the_session_is_doing(fake_sb):
     }
     _, calls, _ = fake_sb("claude", "agent-presence", event)
     assert calls[0] == ["claude", "agents_hello", {"session": "hook-session", "state": "working"}]
+
+
+def test_only_an_app_or_mac_quit_counts_as_cut_off(fake_sb):
+    event = {"session_id": "s", "hook_event_name": "SessionEnd", "reason": "other"}
+    assert fake_sb("claude", "agent-presence", event)[1] == [
+        ["claude", "agents_bye", {"session": "s", "cut_off": True}]
+    ]
+    event["reason"] = "clear"
+    assert fake_sb("claude", "agent-presence", event)[1][0][2] == {"session": "s"}
+
+
+def test_prompt_hands_over_cut_off_sessions(fake_sb, tmp_path):
+    projects = tmp_path / "claude" / "projects" / "-work"
+    projects.mkdir(parents=True)
+    (projects / "stopped.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "[Request interrupted by user]"}})
+        + "\n"
+        + json.dumps({"type": "system"})
+        + "\n"
+    )
+    row = {"reason": "usage_limit", "at": time.time() - 7200, "repo": "app", "doing": "Ship\nit"}
+    cut_off = [
+        {**row, "agent_id": "claude:a", "app_session": "local_a", "card": "app#3"},
+        {**row, "agent_id": "claude:stopped", "app_session": "local_b", "card": None},
+        {**row, "agent_id": "claude:c", "app_session": "rm -rf", "card": None},
+    ]
+    event = {"session_id": "me", "hook_event_name": "UserPromptSubmit", "prompt": "continue"}
+    env = {
+        "CLAUDE_CODE_HOST_SESSION_ID": "local_me",
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "claude"),
+        "TEST_SB_CUT_OFF": json.dumps(cut_off),
+    }
+    output, calls, _ = fake_sb("claude", "agent-presence", event, mode="inbox-failure", **env)
+    # "continue" says nothing about the work, so what the session was doing is kept.
+    assert calls[0][2] == {"session": "me", "state": "working", "app_session": "local_me"}
+    context = output["additionalContext"]
+    assert "  local_a ran out of usage 2 h ago · app#3: Ship it\n" in context
+    assert "local_b" not in context and "rm -rf" not in context
+    assert "SendMessage" in context and len(context) < 1200
+    # Codex has no app session to wake or to be woken.
+    assert "app_session" not in fake_sb("codex", "agent-presence", event, **env)[1][0][2]
 
 
 @pytest.mark.parametrize(

@@ -505,8 +505,12 @@ class Board:
                 by_label[card_shape_line(step["label"], "Step label")] = step["state"]
             if len(by_label) > CARD_STEPS["maxItems"]:
                 raise CapabilityError("invalid_arguments", "A checklist can have at most 10 steps")
-            if list(by_label.values()).count("doing") > 1:
-                raise CapabilityError("invalid_arguments", "Only one step can be doing")
+            doing = [label for label, state in by_label.items() if state == "doing"]
+            if len(doing) > 1:
+                raise CapabilityError(
+                    "invalid_arguments",
+                    f'Only one step can be doing. Set "{doing[0]}" to done or todo first',
+                )
             steps = json.dumps(
                 [{"label": label, "state": state} for label, state in by_label.items()]
             )

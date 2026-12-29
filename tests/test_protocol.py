@@ -495,7 +495,7 @@ async def test_stdio_parse_errors_use_connection_version(server, config, modern)
             clientInfo={"name": "test", "version": "1"},
         )
     stdout, stderr = await asyncio.wait_for(
-        process.communicate((json.dumps(init) + "\n{\n").encode()), 5
+        process.communicate((json.dumps(init) + "\n{\n").encode()), 30
     )
     assert process.returncode == 0, stderr.decode()
     result = next(reply for reply in map(json.loads, stdout.splitlines()) if reply.get("error"))

@@ -20,6 +20,16 @@ from .execution import Execution
 DEFAULT_SOCKET = "/var/run/com.switchboard.elevate.sock"
 MAX_MESSAGE = 512 * 1024
 TOKEN = re.compile(r"\{([a-z][a-z0-9_]{0,30})\}")
+# mdutil exits 0 even when it could not find the disk; only this line says so.
+MDUTIL = "/usr/bin/mdutil"
+MDUTIL_ERROR = re.compile(r"^Error: .+", re.M)
+
+
+def hidden_failure(steps, output):
+    """The error a command printed while exiting 0, or None."""
+    if any(argv[0] == MDUTIL for argv in steps) and (error := MDUTIL_ERROR.search(output)):
+        return error[0]
+    return None
 
 
 class ElevateError(CapabilityError):
@@ -442,8 +452,11 @@ class RootActions:
                 if state == "running" and time.time() < action["deadline"]:
                     self.schedule(ask_id)
                     return
+                hidden = hidden_failure(action.get("steps") or [], reply.get("output", ""))
                 action["result"] = (
-                    "applied" if state == "done" and reply.get("exit") == 0 else "failed"
+                    "applied"
+                    if state == "done" and reply.get("exit") == 0 and not hidden
+                    else "failed"
                 )
                 action["message"] = {
                     "done": "Completed",
@@ -452,6 +465,8 @@ class RootActions:
                     "unknown": "Root helper has no receipt for this approval. "
                     "Check the Mac before requesting a new Face ID approval.",
                 }.get(state, "Timed out waiting for root helper")
+                if state == "done" and hidden:
+                    action["message"] = f"Not everything worked: {hidden[:200]}"
                 if "exit" in reply:
                     action["exit"] = reply["exit"]
                 action["output"] = reply.get("output", "")[-4000:]

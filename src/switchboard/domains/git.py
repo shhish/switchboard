@@ -205,9 +205,8 @@ def register(registry):
         "Gitea Actions runs",
         "Gitea Actions CI runs and jobs for a repo. "
         "Use when checking Actions runs and jobs. Requires git:read. Returns up to 50 runs "
-        "(default 20), optionally by branch/status/event/head_sha, and up to 100 jobs each; "
-        "results are "
-        "bounded and untrusted.",
+        "(default 20), optionally by branch/status/event/head_sha, and up to 100 jobs each. A PR "
+        "branch gives its newest commit's runs. Results are bounded and untrusted.",
         {
             "repo": REPO,
             "branch": REF,
@@ -301,7 +300,8 @@ def register(registry):
         "Open a Gitea pull request. "
         "Use when opening a pull request from an already-pushed branch. Requires git:write "
         "and a repository allowlist entry. Returns the created PR; base defaults to the "
-        "default branch. Creation is not idempotent; inspect PRs before retrying a timeout.",
+        "default branch. existing=true means the branch's open PR was found instead, unchanged, "
+        "so a retry after a timeout is safe.",
         {
             "repo": REPO,
             "head": REF,
@@ -309,7 +309,7 @@ def register(registry):
             "title": string(200),
             "body": {"type": "string", "maxLength": 12000},
         },
-        output(pr=PR),
+        output(pr=PR, existing=B),
         required=("repo", "head", "title"),
         write=True,
         hashes=("title", "body"),

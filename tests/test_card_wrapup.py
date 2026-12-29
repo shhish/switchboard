@@ -48,18 +48,24 @@ def codex_call(tool, **args):
     }
 
 
-def run(tmp_path, records, *, session="s1", active=False, transcript=None):
+def run(
+    tmp_path, records, *, session="s1", active=False, transcript=None, sb="/usr/bin/false", **event
+):
     path = transcript or tmp_path / "t.jsonl"
     if transcript is None:
         path.write_text("".join(json.dumps(r) + "\n" for r in records))
-    event = {"transcript_path": str(path), "session_id": session, "stop_hook_active": active}
+    event |= {"transcript_path": str(path), "session_id": session, "stop_hook_active": active}
     out = subprocess.run(
         [sys.executable, str(SCRIPT)],
         input=json.dumps(event),
         capture_output=True,
         text=True,
-        env={"SWITCHBOARD_WRAPUP_STATE": str(tmp_path / "state"), "PATH": "/usr/bin:/bin"},
-        timeout=10,
+        env={
+            "SWITCHBOARD_WRAPUP_STATE": str(tmp_path / "state"),
+            "PATH": "/usr/bin:/bin",
+            "SWITCHBOARD_SB": str(sb),  # Never the live service.
+        },
+        timeout=30,
         check=True,
     )
     return json.loads(out.stdout) if out.stdout.strip() else None
@@ -171,3 +177,40 @@ def test_shell_text_that_only_mentions_a_call_is_ignored(tmp_path):
         assert run(tmp_path, [claude_bash(command)], session=f"m{n}") is None, command
     real = "cd /tmp && ~/.local/bin/" + call
     assert "demo#7" in run(tmp_path, [claude_bash(real)], session="real")["reason"]
+
+
+def test_a_finished_turn_reports_how_it_ended(tmp_path):
+    log = tmp_path / "calls"
+    sb = tmp_path / "sb"
+    sb.write_text(f'#!/bin/sh\nprintf "%s %s %s\\n" "$2" "$4" "$6" >> {log}\necho "{{}}"\n')
+    sb.chmod(0o700)
+    claim = [claude_call("board_move", card="demo#4", column="In progress")]
+
+    def state(records=(), **event):
+        log.unlink(missing_ok=True)
+        run(tmp_path, records, sb=sb, **event)
+        if not log.exists():
+            return None
+        client, tool, args = log.read_text().split(" ", 2)
+        assert (client, tool) == ("claude", "agents_hello")
+        return {key: value for key, value in json.loads(args).items() if key != "session"}
+
+    assert state(claim) is None  # The reminder keeps the turn going.
+    assert state(claim, active=True) == {"state": "idle"}
+    running = {"id": "b1", "type": "shell", "status": "running"}
+    assert state(background_tasks=[running]) == {"state": "waiting"}
+    assert state(background_tasks=[{**running, "status": "completed"}]) == {"state": "idle"}
+    stopped = {"state": "idle", "stopped": "usage_limit"}
+    for text in (
+        "Your usage limit has been reached, so I'm stopping here. 0.22.0 isn't out yet.",
+        "Not reviewed or shipped, because my usage limit was reached.",
+        "**I've hit the Claude usage limit, so I'm stopping here.**",
+    ):
+        assert state(last_assistant_message=text, background_tasks=[running]) == stopped
+    for text in (
+        "Its session stopped on the usage limit partway through.",
+        "I'll start a few at a time to avoid hitting the usage limit again.",
+        "Your usage limit has been reached, but everything you asked for is done.",
+        "Claude is at 21% of its 5-hour window.",
+    ):
+        assert state(last_assistant_message=text) == {"state": "idle"}
